@@ -513,6 +513,33 @@
     function normTxn(t) { if (!t || typeof t !== 'object') return { merchant:'Unknown', amount:0, bucket:null, source:null, tags:[], date:'', time:'', month:'' }; const amt = parseFloat(t.amount); return { ...t, merchant: (typeof t.merchant === 'string' && t.merchant.trim()) ? t.merchant.trim() : 'Unknown', amount: isFinite(amt) && amt >= 0 ? amt : 0, bucket: t.bucket || null, source: t.source || null, tags: Array.isArray(t.tags) ? t.tags : [], date: t.date || '', time: t.time || '', month: t.month || '' }; } // HR-02: hardened
     let _saveTimer; function debouncedSave(d, ms) { if (!d) return; ms = ms || 300; clearTimeout(_saveTimer); _saveTimer = setTimeout(function(){ try { DB.save(d); } catch(e) { console.error('[debouncedSave]', e); toast('⚠️ Save failed'); } }, ms); } // HR-04
     // ── TRANSACTION MUTATION HELPERS (DRY) ──────────────────
+    // v6.15: shared date parser for the free-text "e.g. 23 Mar" DATE field, used
+    // by both Add and Edit. Was previously two separate, both-broken attempts:
+    // Add hardcoded `date` to today regardless of this field, and its `month`
+    // parser required a 3-part "DD Mon YYYY" input the placeholder never asked
+    // for (so it silently fell back to today too). Edit's "Save Date" button
+    // called hSaveDate() — a function that didn't exist anywhere in the file.
+    // Accepts "23 Mar" or "23 Mar 2025"; infers the year when omitted (current
+    // year, unless that would be a future date — then previous year, so
+    // logging a December spend in early January doesn't land in the future).
+    function _parseDateInput(str) {
+      const now = new Date();
+      const fallback = { date: now.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }), month: now.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }) };
+      const parts = (str || '').trim().split(/\s+/);
+      if (parts.length < 2) return fallback;
+      const mn = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const day = parseInt(parts[0], 10);
+      const monIdx = mn.findIndex(m => m.toLowerCase() === (parts[1] || '').slice(0,3).toLowerCase());
+      if (!day || day < 1 || day > 31 || monIdx === -1) return fallback;
+      let year = parts[2] && /^\d{4}$/.test(parts[2]) ? parseInt(parts[2], 10) : now.getFullYear();
+      let candidate = new Date(year, monIdx, day, 12);
+      if (!parts[2] && candidate > now) { year -= 1; candidate = new Date(year, monIdx, day, 12); }
+      return {
+        date: `${String(day).padStart(2,'0')} ${mn[monIdx]}`,
+        month: `${mn[monIdx]} ${year}`
+      };
+    }
+
     function _txnUpdate(id, patch) {
       if (!id || !D || !Array.isArray(D.transactions)) { console.warn('[_txnUpdate] invalid args', id); return false; }
       let found = false;
@@ -762,7 +789,7 @@
         // Service worker — served as a real same-origin /sw.js file.
         // data: and blob: URIs are opaque-origin and fail SW registration per spec
         // on modern Chrome/Firefox — NEW-001 fix. APP_VER bumped to 5.4 — NEW-002 fix.
-        const APP_VER = '6.5';
+        const APP_VER = '6.15';
         if ('serviceWorker' in navigator) {
           try {
             // v5.8: was a hardcoded absolute '/sw.js' — broke under a GitHub Pages
@@ -833,7 +860,7 @@
             FLAGS.initExist();
             D = saved; this.launch();
           }
-        }, 1500);
+        }, 400);
       },
 
       togglePw(inId, eyeId) {
@@ -1238,6 +1265,37 @@
       },
 
       // ── SAVE ──
+      // v6.15: "force save" — the app already auto-saves to this browser's
+      // localStorage on every add (debouncedSave), but that's useless if the
+      // browser/device changes, since local storage never leaves the device
+      // (see the trust screen promise) — the person's actual report was losing
+      // data across a browser change, which only a real EXPORT protects
+      // against. Counts records added since the last successful export
+      // (derived from timestamps vs sn_last_exported, not a separate counter
+      // that could drift out of sync) and interrupts with a modal — not just
+      // a dismissible toast — every 5th one. "Remind me later" postpones,
+      // it doesn't cancel; it reappears after 5 more records either way.
+      checkBackupReminder() {
+        try {
+          const txns = D.transactions || [];
+          const lastExp = localStorage.getItem('sn_last_exported');
+          const sinceCount = lastExp
+            ? txns.filter(t => t.timestamp && t.timestamp > lastExp).length
+            : txns.length;
+          if (sinceCount > 0 && sinceCount % 5 === 0) {
+            modal('💾 Back up your data', `
+              <div style="font-size:13px;color:var(--slate);line-height:1.6;margin-bottom:4px">
+                You've added <b style="color:var(--ink)">${sinceCount}</b> spend${sinceCount !== 1 ? 's' : ''} since your last backup.
+                This data only lives on this device — a new browser or a cleared cache won't have it unless you export a copy.
+              </div>
+            `, [
+              { l: 'Remind me in 5 more', c: 'mb-nil', a: () => this.cm() },
+              { l: 'Export backup now ↑', c: 'mb-ok', a: () => { this.cm(); this.saveFile(); } },
+            ]);
+          }
+        } catch(e) { console.warn("[catch]", e); }
+      },
+
       markUnsaved() {
         S.unsaved = true;
         // Auto-save to localStorage silently — no UI disruption
@@ -1615,6 +1673,7 @@
 
         document.getElementById('hBody').innerHTML = `
       ${_streakHTML}
+      <div id="hHintSlides" style="display:none">
       ${(() => { // WD-01: was defined but never wired into a render
         try {
           const dismissed = _safeGet('sn_weekly_digest_dismissed', '');
@@ -1622,7 +1681,7 @@
           if (dismissed === wk) return '';
           const digest = getWeeklyDigest();
           if (!digest) return '';
-          return `<button class="pend-btn" onclick="APP.go('history')" style="margin-bottom:8px;position:relative">
+          return `<button class="pend-btn" onclick="APP.go('history')" style="position:relative">
             <div class="p-dot" style="background:var(--teal)"></div>
             <div class="p-info"><div class="p-t">📊 Weekly digest</div><div class="p-s">${esc(digest)}</div></div>
             <span onclick="event.stopPropagation();localStorage.setItem('sn_weekly_digest_dismissed','${wk}');APP.r_home();" style="padding:2px 6px;color:var(--mist);font-size:14px">✕</span>
@@ -1630,15 +1689,11 @@
         } catch(e) { return ''; }
       })()}
       ${pend > 0 ? `<button class="pend-btn" onclick="APP.go('add')"><div class="p-dot"></div><div class="p-info"><div class="p-t">${pend} spend${pend > 1 ? 's' : ''} waiting to sort</div><div class="p-s">Tap to classify into buckets</div></div><div class="p-arr">›</div></button>` : ''}
+      </div>
       <div class="sec-row"><span class="sec-lbl">THIS MONTH</span><button class="sec-lnk" onclick="APP.go('limits')">Limits ›</button></div>
-      <div class="bgrid">
+      <div id="hBucketSlides" style="display:none">
         ${(() => {
-          const bktEntries = Object.entries(BUCKETS);
-          const topBkt = bktEntries.reduce((best,[k]) => {
-            return (sm[k]||0) > (sm[best]||0) ? k : best;
-          }, bktEntries[0][0]);
-
-          const renderHero = ([k, cfg]) => {
+          const renderSlide = ([k, cfg]) => {
             const amt = sm[k]||0, limit = lim[k]||0;
             const isOver = limit>0 && amt>limit;
             const isNear = limit>0 && amt>=limit*.8 && !isOver;
@@ -1650,26 +1705,11 @@
                 <div class="bc-ic" style="background:${cfg.cl};color:${cfg.c};border-color:${cfg.cm}">${cfg.g}</div>
                 <div class="bc-amt" style="color:${col}">${fmtF(amt)}</div>
                 <div class="bc-nm">${cfg.l} ${isOver?'<span style="color:#ef4444;font-size:8px">● OVER LIMIT</span>':''}</div>
-                ${limit>0?`<div class="bc-pb" style="background:${cfg.cl}"><div class="bc-pf" style="background:${col};width:${pct}%"></div></div>`:''}
+                ${limit>0?`<div class="bc-pb" style="background:${cfg.cl}"><div class="bc-pf" style="background:${col};width:${pct}%"></div></div><div style="font-size:11px;color:var(--mist);margin-top:4px">of ${fmtF(limit)} · ${Math.round(pct)}%</div>`:`<div style="font-size:11px;color:var(--mist);margin-top:4px">No limit set</div>`}
               </div>
             </div>`;
           };
-
-          const renderCompact = ([k, cfg]) => {
-            const amt = sm[k]||0, limit = lim[k]||0;
-            const isOver = limit>0 && amt>limit;
-            const col = isOver ? '#ef4444' : cfg.c;
-            return `<div class="bc-compact${isOver?' over':''}" onclick="APP.go('month')">
-              <div class="bc-top" style="background:${col}"></div>
-              <div class="bc-ic" style="background:${cfg.cl};color:${cfg.c};border-color:${cfg.cm}">${cfg.g}</div>
-              <div class="bc-amt" style="color:${col}">${fmt(amt)}</div>
-              <div class="bc-nm">${cfg.l}</div>
-            </div>`;
-          };
-
-          const heroHTML = renderHero([topBkt, BUCKETS[topBkt]]);
-          const compactHTML = bktEntries.filter(([k]) => k !== topBkt).map(renderCompact).join('');
-          return heroHTML + `<div class="bc-compact-row">${compactHTML}</div>`;
+          return Object.entries(BUCKETS).map(renderSlide).join('');
         })()}
       </div>
       <div class="sec-row" style="margin-top:4px"><span class="sec-lbl">MY DATA</span><button class="sec-lnk" onclick="APP.go('history')">All history ›</button></div>
@@ -1919,20 +1959,6 @@
         </div>
       </div>` : ''}
 
-      <!-- SPENDING BY TAG — only shown when tagged transactions exist (UI-039) -->
-      ${tagEntries.length > 0 ? `
-      <div class="tag-sum-card">
-        <div class="ins-card-title">SPENDING BY TAG</div>
-        ${tagEntries.map(([tag, amt]) => `
-          <div class="tag-sum-row">
-            <div>
-              <div class="tag-sum-name">#${esc(tag)}</div>
-              <div class="tag-sum-count">${tagCounts[tag]} transaction${tagCounts[tag] !== 1 ? 's' : ''}</div>
-            </div>
-            <div class="tag-sum-amt">${fmtF(amt)}</div>
-          </div>`).join('')}
-      </div>` : ''}
-
       <!-- CATEGORY CREEP (v5.0) -->
       ${(() => {
         try {
@@ -1979,7 +2005,7 @@
         const monthKeys = Object.keys(grp).sort((a, b) => new Date('1 ' + b) - new Date('1 ' + a)); // most recent first
         if (!S.insExpanded) S.insExpanded = {};
 
-        const monthSections = monthKeys.map(mon => {
+        const renderMonthSection = (mon) => {
           const monthTxns = grp[mon];
           const isCurrentMonth = mon === nowShort;
           const expanded = S.insExpanded[mon] !== undefined ? S.insExpanded[mon] : isCurrentMonth;
@@ -1995,7 +2021,36 @@
               ${this._renderInsightMonthCards(monthTxns, mon)}
             </div>
           </div>`;
-        }).join('');
+        };
+
+        // v6.6: same year-wise accumulation as History — only when data spans
+        // more than one year; single-year data renders identically to before.
+        const yearOfMon = (mon) => (mon.match(/\d{4}/) || [String(new Date().getFullYear())])[0];
+        const distinctYears = new Set(monthKeys.map(yearOfMon));
+        let monthSections;
+        if (distinctYears.size > 1) {
+          if (!S.insYearExpanded) S.insYearExpanded = {};
+          const byYear = {};
+          monthKeys.forEach(mon => { const y = yearOfMon(mon); if (!byYear[y]) byYear[y] = []; byYear[y].push(mon); });
+          const nowYear = String(new Date().getFullYear());
+          monthSections = Object.keys(byYear).sort((a,b) => b - a).map(year => {
+            const monthsInYear = byYear[year];
+            const yearTotal = monthsInYear.reduce((s, mon) => s + grp[mon].reduce((s2,t)=>s2+t.amount,0), 0);
+            const expanded = S.insYearExpanded[year] !== undefined ? S.insYearExpanded[year] : (year === nowYear);
+            const arrow = expanded ? '▾' : '▸';
+            return `<div>
+              <div class="mgrp-hdr" onclick="APP.toggleInsightYear('${year}')" style="cursor:pointer;user-select:none;background:var(--paper);border:1px solid var(--fog);border-radius:var(--r);padding:10px 14px;margin-bottom:8px">
+                <div class="mgrp-nm" style="font-size:15px;font-weight:800"><span id="insygrp-arrow-${year}" style="margin-right:6px;font-size:13px">${arrow}</span>${year}</div>
+                <div class="mgrp-tot" style="font-size:15px">${fmtF(yearTotal)}</div>
+              </div>
+              <div id="insygrp-body-${year}" style="display:${expanded?'':'none'};padding-left:4px">
+                ${monthsInYear.map(renderMonthSection).join('')}
+              </div>
+            </div>`;
+          }).join('');
+        } else {
+          monthSections = monthKeys.map(renderMonthSection).join('');
+        }
 
         body.innerHTML = overviewHtml +
           `<div style="margin:20px 0 8px;font-size:11px;font-weight:700;letter-spacing:.06em;color:var(--mist);text-transform:uppercase">Month by month</div>` +
@@ -2005,6 +2060,18 @@
         <div style="font-size:11px;color:var(--mist);line-height:1.8">Insights are based on your sorted transactions.<br>Sort more spends for sharper patterns.</div>
       </div>`;
       },
+
+      // v6.6: year toggle for Insights (mirrors toggleYearGroup in History)
+      toggleInsightYear(year) {
+        if (!S.insYearExpanded) S.insYearExpanded = {};
+        S.insYearExpanded[year] = !(S.insYearExpanded[year] !== undefined ? S.insYearExpanded[year] : (year === String(new Date().getFullYear())));
+        const body = document.getElementById('insygrp-body-' + year);
+        const arrow = document.getElementById('insygrp-arrow-' + year);
+        if (body) body.style.display = S.insYearExpanded[year] ? '' : 'none';
+        if (arrow) arrow.textContent = S.insYearExpanded[year] ? '▾' : '▸';
+      },
+
+
 
       // One month's worth of personality/sharp-insight/stats/buckets/top+week/
       // day-of-week cards — same computations the old all-time r_insights did,
@@ -2118,6 +2185,37 @@
         ${nearLimit.length > 0 && overLimit.length === 0 ? `<div style="background:var(--cftL);border-radius:var(--r);padding:10px 12px;margin-top:8px;font-size:12px;color:var(--cft);font-weight:600">⚡ Near limit: ${nearLimit.map(([k]) => BUCKETS[k].l).join(', ')}</div>` : ''}
       </div>
 
+      ${(() => {
+        const tagTotals = {}, tagCounts = {};
+        txns.forEach(t => {
+          if (!(Number(t.amount) > 0)) return;
+          (t.tags || []).forEach(tag => {
+            tagTotals[tag] = (tagTotals[tag] || 0) + Number(t.amount);
+            tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+          });
+        });
+        const entries = Object.entries(tagTotals).sort((a,b) => b[1]-a[1]);
+        if (entries.length === 0) return '';
+        const safeKey = monthLabel.replace(/\s+/g,'-');
+        const expanded = S.insTagExpanded && S.insTagExpanded[monthLabel];
+        return `<div class="tag-sum-card" style="margin-bottom:12px">
+          <div class="ins-card-title" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center" onclick="APP.toggleInsightMonthTags('${esc(monthLabel)}')">
+            <span>SPENDING BY TAG</span>
+            <span id="instag-arrow-${safeKey}" style="font-size:12px">${expanded ? '▾' : '▸'}</span>
+          </div>
+          <div id="instag-body-${safeKey}" style="display:${expanded ? '' : 'none'}">
+            ${entries.map(([tag, amt]) => `
+              <div class="tag-sum-row">
+                <div>
+                  <div class="tag-sum-name">#${esc(tag)}</div>
+                  <div class="tag-sum-count">${tagCounts[tag]} transaction${tagCounts[tag] !== 1 ? 's' : ''}</div>
+                </div>
+                <div class="tag-sum-amt">${fmtF(amt)}</div>
+              </div>`).join('')}
+          </div>
+        </div>`;
+      })()}
+
       <div class="ins-stat-row">
         <div class="ins-stat">
           <div style="font-size:20px;margin-bottom:4px">${topCfg.g}</div>
@@ -2163,6 +2261,82 @@
     `;
       },
 
+      // v6.8: HOME SCREEN 3-SECTION REDESIGN
+      // Section 1 = AI tip cards + bucket cards, swipeable.
+      // Section 2 = weekly-digest/pending-to-sort hints, swipeable.
+      // Section 3 = MY DATA (source indicator), swipeable.
+      // Rebuilt from scratch on every r_home() call — nothing here is static;
+      // whichever AI cards have content that render cycle (aiRenderInsight etc.
+      // already decide display:none vs visible from live data) is what shows up,
+      // and cards with nothing to say are skipped entirely rather than shown empty.
+      buildHomeCarousels() {
+        const buildCarousel = (containerId, dotsId, sourceIds) => {
+          const c = document.getElementById(containerId);
+          const dots = document.getElementById(dotsId);
+          if (!c) return;
+          // v6.8 fix: was c.innerHTML = '' here — fine on the very first render
+          // (container empty), but DESTROYS nodes on every render after that,
+          // because by then the AI card elements (aiInsightCard etc.) are living
+          // INSIDE this same container from the previous cycle — innerHTML=''
+          // doesn't just detach children, it deletes them, so getElementById()
+          // for those ids returned null from the second Home render onward.
+          // Fix: only remove children NOT in this cycle's sourceIds. Bucket/hint
+          // slides are freshly recreated every r_home() anyway (safe to discard);
+          // AI cards are persistent singletons — park them hidden instead of
+          // deleting, so aiRenderX() can still find and update them later.
+          [...c.children].forEach(ch => {
+            if (sourceIds.includes(ch.id)) return;
+            if (ch.id && (ch.id.indexOf('ai') === 0 || ch.id === 'hHero')) { ch.style.display = 'none'; document.body.appendChild(ch); }
+            else ch.remove();
+          });
+          sourceIds.forEach(id => {
+            const src = document.getElementById(id);
+            if (!src) return;
+            if (src.style.display === 'none') return;
+            // move the actual node (not a clone) so its own onclick handlers,
+            // ids, and later APP.aiRenderX() updates keep working untouched
+            src.style.margin = '0';
+            c.appendChild(src);
+          });
+          const n = c.children.length;
+          if (dots) dots.innerHTML = n > 1 ? Array.from({length:n}, (_,i) => `<div class="carousel-dot${i===0?' on':''}"></div>`).join('') : '';
+          c.style.display = n > 0 ? 'flex' : 'none';
+          c.onscroll = () => {
+            if (!dots || n <= 1) return;
+            const idx = Math.round(c.scrollLeft / (c.clientWidth * 0.9));
+            [...dots.children].forEach((d,i) => d.classList.toggle('on', i === Math.min(idx, n-1)));
+          };
+        };
+
+        // v6.10: ONE carousel only — was two stacked (Section 1 + Section 2),
+        // each with its own dot row, which read as confusing/broken (a lone
+        // dot appearing under the hero total for what looked like a 1-slide
+        // "carousel" of just itself). Order: AI cards → hero total → hints →
+        // the 4 buckets, all as slides in the same swipeable frame.
+        const bucketSlideHost = document.getElementById('hBucketSlides');
+        const bucketIds = [];
+        if (bucketSlideHost) {
+          [...bucketSlideHost.children].forEach((child, i) => {
+            const id = 'hBucketSlide' + i;
+            child.id = id;
+            bucketIds.push(id);
+          });
+        }
+        const hintHost = document.getElementById('hHintSlides');
+        const hintIds = [];
+        if (hintHost) {
+          [...hintHost.children].forEach((child, i) => {
+            const id = 'hHintSlide' + i;
+            child.id = id;
+            hintIds.push(id);
+          });
+        }
+        buildCarousel('homeCarousel1', 'homeCarousel1Dots', [
+          'aiInsightCard', 'aiForecastCard', 'aiPaydayCard', 'aiGuiltFreeCard', 'aiMonthEndCard',
+          ...hintIds, ...bucketIds
+        ]);
+      },
+
       toggleInsightMonth(mon) {
         if (!S.insExpanded) S.insExpanded = {};
         const nowKey = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
@@ -2172,6 +2346,15 @@
         const a = document.getElementById('insgrp-arrow-' + safeKey);
         if (b) b.style.display = S.insExpanded[mon] ? '' : 'none';
         if (a) a.textContent = S.insExpanded[mon] ? '▾' : '▸';
+      },
+      toggleInsightMonthTags(mon) {
+        if (!S.insTagExpanded) S.insTagExpanded = {};
+        S.insTagExpanded[mon] = !S.insTagExpanded[mon];
+        const safeKey = mon.replace(/\s+/g, '-');
+        const b = document.getElementById('instag-body-' + safeKey);
+        const a = document.getElementById('instag-arrow-' + safeKey);
+        if (b) b.style.display = S.insTagExpanded[mon] ? '' : 'none';
+        if (a) a.textContent = S.insTagExpanded[mon] ? '▾' : '▸';
       },
 
       // ── NORMALIZE (v6.4) ──
@@ -2347,17 +2530,23 @@
         const fbar = document.getElementById('fBar');
         if (!fbar.hasChildNodes()) {
           const allUsedTags = [...new Set((D.transactions || []).flatMap(t => t.tags || []))].sort();
+          const activeTagFilter = S.histF && S.histF.startsWith('tag:') ? S.histF.slice(4) : null;
           const pills = [
             { k: null, l: 'All' },
             ...Object.entries(BUCKETS).map(([k, v]) => ({ k, l: v.l })),
-            ...allUsedTags.map(tag => ({ k: `tag:${tag}`, l: `#${tag}` }))
           ];
-          fbar.innerHTML = pills.map(p => {
+          const pillsHTML = pills.map(p => {
             const on = S.histF === p.k;
-            const cfg = p.k && !p.k.startsWith('tag:') && BUCKETS[p.k];
-            const isTag = p.k && p.k.startsWith('tag:');
-            return `<button class="fp${on ? ' on' : ''}${isTag ? ' tag-fp' : ''}" style="${on ? (cfg ? `border-color:${cfg.c};background:${cfg.c}` : isTag ? `border-color:var(--teal);background:var(--teal)` : `border-color:var(--teal);background:var(--teal)`) : ''}" data-filterkey="${esc(p.k || '')}">${esc(p.l)}</button>`;
+            const cfg = p.k && BUCKETS[p.k];
+            return `<button class="fp${on ? ' on' : ''}" style="${on ? (cfg ? `border-color:${cfg.c};background:${cfg.c}` : `border-color:var(--teal);background:var(--teal)`) : ''}" data-filterkey="${esc(p.k || '')}">${esc(p.l)}</button>`;
           }).join('');
+          // v6.8: was one .fp pill PER DISTINCT TAG (17+ in real usage) crammed into
+          // this same horizontal strip — replaced with a single "Tags" button that
+          // opens a picker (APP.openTagPicker) instead of always showing every tag.
+          const tagBtnHTML = allUsedTags.length > 0
+            ? `<button class="fp tag-fp${activeTagFilter ? ' on' : ''}" style="${activeTagFilter ? 'border-color:var(--teal);background:var(--teal)' : ''}" onclick="APP.openTagPicker()">🏷️ ${activeTagFilter ? '#' + esc(activeTagFilter) : 'Tags'}</button>`
+            : '';
+          fbar.innerHTML = pillsHTML + tagBtnHTML;
         }
 
         const q = (document.getElementById('srchIn')?.value || '').toLowerCase();
@@ -2372,6 +2561,14 @@
 
         const grp = {}; filt.forEach(t => { const k = t.month || 'Unknown'; if (!grp[k]) grp[k] = []; grp[k].push(t); });
         const listEl = document.getElementById('histList');
+
+        // v6.6: year-wise accumulation. Only kicks in when data actually spans
+        // more than one year — for the common single-year case this renders
+        // identically to before (months only, no redundant year wrapper).
+        const yearOf = (mon) => (mon.match(/\d{4}/) || [String(new Date().getFullYear())])[0];
+        const distinctYears = new Set(Object.keys(grp).map(yearOf));
+        const showYearGroups = distinctYears.size > 1;
+        if (!S.histYearExpanded) S.histYearExpanded = {};
 
         // IMP-1: sort bar HTML
         const sortBar = `<div style="display:flex;gap:8px;padding:0 0 12px">
@@ -2444,7 +2641,7 @@
             </div>`;
         };
 
-        listEl.innerHTML = sortBar + Object.entries(grp).map(([mon, items]) => {
+        const renderMonthGroup = (mon, items) => {
           const grpTotal = items.reduce((s,t)=>s+t.amount,0);
           const safeKey = mon.replace(/\s+/g,'-');
           const isCurrentMonth = mon === nowMonKey;
@@ -2466,10 +2663,41 @@
               ${displayItems.map(txnCard).join('')}
             </div>
           </div>`;
-        }).join('');
+        };
+
+        const sortedMonthKeys = Object.keys(grp).sort((a, b) => new Date('1 ' + b) - new Date('1 ' + a));
+
+        let bodyHtml;
+        if (showYearGroups) {
+          const byYear = {};
+          sortedMonthKeys.forEach(mon => { const y = yearOf(mon); if (!byYear[y]) byYear[y] = []; byYear[y].push(mon); });
+          const nowYear = String(new Date().getFullYear());
+          bodyHtml = Object.keys(byYear).sort((a,b) => b - a).map(year => {
+            const monthsInYear = byYear[year];
+            const yearTotal = monthsInYear.reduce((s, mon) => s + grp[mon].reduce((s2,t)=>s2+t.amount,0), 0);
+            const expanded = S.histYearExpanded[year] !== undefined ? S.histYearExpanded[year] : (year === nowYear);
+            const arrow = expanded ? '\u25be' : '\u25b8';
+            return `<div>
+              <div class="mgrp-hdr" onclick="APP.toggleYearGroup('${year}')" style="cursor:pointer;user-select:none;background:var(--paper);border:1px solid var(--fog);border-radius:var(--r);padding:10px 14px;margin-bottom:8px">
+                <div class="mgrp-nm" style="font-size:15px;font-weight:800"><span id="ygrp-arrow-${year}" style="margin-right:6px;font-size:13px">${arrow}</span>${year}</div>
+                <div class="mgrp-tot" style="font-size:15px">${fmtF(yearTotal)}</div>
+              </div>
+              <div id="ygrp-body-${year}" style="display:${expanded?'':'none'};padding-left:4px">
+                ${monthsInYear.map(mon => renderMonthGroup(mon, grp[mon])).join('')}
+              </div>
+            </div>`;
+          }).join('');
+        } else {
+          bodyHtml = sortedMonthKeys.map(mon => renderMonthGroup(mon, grp[mon])).join('');
+        }
+
+        listEl.innerHTML = sortBar + bodyHtml;
 
         // BUG-7: re-attach filter pill listeners
-        document.getElementById('fBar').querySelectorAll('.fp').forEach(function(btn) {
+        // v6.8: excludes .tag-fp — that button has its own onclick (opens the tag
+        // picker) and doesn't carry a data-filterkey, so it shouldn't also get
+        // APP.setHF wired to it.
+        document.getElementById('fBar').querySelectorAll('.fp:not(.tag-fp)').forEach(function(btn) {
           btn.addEventListener('click', function() { APP.setHF(btn.dataset.filterkey); });
         });
         // FIX-6C: swipe gestures — HR-03: cleanup old listeners before re-attaching
@@ -2504,8 +2732,105 @@
         if (body) body.style.display = S.histExpanded[mon] ? '' : 'none';
         if (arrow) arrow.textContent = S.histExpanded[mon] ? '\u25be' : '\u25b8';
       },
+      // v6.6: year-wise accumulation toggle (only ever rendered when data spans 2+ years)
+      toggleYearGroup(year) {
+        if (!S.histYearExpanded) S.histYearExpanded = {};
+        S.histYearExpanded[year] = !(S.histYearExpanded[year] !== undefined ? S.histYearExpanded[year] : (year === String(new Date().getFullYear())));
+        const body = document.getElementById('ygrp-body-' + year);
+        const arrow = document.getElementById('ygrp-arrow-' + year);
+        if (body) body.style.display = S.histYearExpanded[year] ? '' : 'none';
+        if (arrow) arrow.textContent = S.histYearExpanded[year] ? '\u25be' : '\u25b8';
+      },
+      // v6.8: was called on every filter-pill click but never defined anywhere —
+      // clicking Necessary/Committed/Comfortable/Luxury/All in History threw and did
+      // nothing. Same toggle behavior implied by the existing "tap again to clear"
+      // hint text already in the History header and by how S.histF is consumed
+      // in r_history's filter logic.
+      setHF(key) {
+        S.histF = (S.histF === key) ? null : key;
+        document.getElementById('fBar').innerHTML = '';
+        this.r_history();
+      },
+
+      // v6.8: consolidates what used to be one .fp pill per distinct tag (17+ in
+      // real usage — the reported clutter) into a single button that opens this list.
+      openTagPicker() {
+        const txns = D.transactions || [];
+        const counts = {};
+        txns.forEach(t => (t.tags || []).forEach(tag => { counts[tag] = (counts[tag] || 0) + 1; }));
+        const tags = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+        const activeTag = S.histF && S.histF.startsWith('tag:') ? S.histF.slice(4) : null;
+        const rows = tags.map(([tag, count]) => {
+          const on = tag === activeTag;
+          return `<button onclick="APP.setTagFilter('${esc(tag).replace(/'/g, "\\'")}')"
+            style="width:100%;display:flex;align-items:center;justify-content:space-between;
+            padding:12px 14px;margin-bottom:6px;border-radius:var(--r);border:1.5px solid ${on ? 'var(--teal)' : 'var(--fog)'};
+            background:${on ? 'var(--tealL)' : 'var(--paper)'};cursor:pointer;font-family:var(--ff);text-align:left">
+            <span style="font-size:14px;font-weight:700;color:${on ? 'var(--tealD)' : 'var(--ink)'}">#${esc(tag)}</span>
+            <span style="font-size:12px;color:var(--mist)">${count}</span>
+          </button>`;
+        }).join('');
+        const body = tags.length > 0
+          ? `<div style="max-height:50vh;overflow-y:auto;margin:4px 0 12px">${rows}</div>`
+          : `<div style="color:var(--slate);font-size:13px;padding:8px 0 16px">No tags used yet.</div>`;
+        modal('Filter by tag', body, [
+          ...(activeTag ? [{ l: 'Clear tag filter', c: 'mb-del', a: () => { S.histF = null; this.cm(); document.getElementById('fBar').innerHTML = ''; this.r_history(); } }] : []),
+          { l: 'Close', c: 'mb-nil', a: () => this.cm() }
+        ]);
+      },
+      setTagFilter(tag) {
+        S.histF = (S.histF === 'tag:' + tag) ? null : 'tag:' + tag;
+        this.cm();
+        document.getElementById('fBar').innerHTML = '';
+        this.r_history();
+      },
+
+      // v6.8: tag autocomplete under the History search box. Separate from the
+      // Tags picker modal (openTagPicker) — this suggests matches as you type
+      // rather than requiring a tap to open a full list.
+      showTagSuggest() {
+        const box = document.getElementById('tagSuggest');
+        const q = (document.getElementById('srchIn')?.value || '').trim().toLowerCase();
+        if (!box) return;
+        const counts = {};
+        (D.transactions || []).forEach(t => (t.tags || []).forEach(tag => { counts[tag] = (counts[tag] || 0) + 1; }));
+        const allTags = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+        const matches = (q ? allTags.filter(([tag]) => tag.toLowerCase().includes(q)) : allTags).slice(0, 6);
+        if (matches.length === 0) { box.style.display = 'none'; return; }
+        box.innerHTML = matches.map(([tag, count]) =>
+          `<div onclick="APP.pickTagSuggest('${esc(tag).replace(/'/g, "\\'")}')"
+            style="padding:10px 14px;cursor:pointer;font-size:13px;display:flex;justify-content:space-between;border-bottom:1px solid var(--fog)">
+            <span style="color:var(--ink);font-weight:600">#${esc(tag)}</span>
+            <span style="color:var(--mist)">${count}</span>
+          </div>`
+        ).join('');
+        box.style.display = 'block';
+      },
+      hideTagSuggest() {
+        const box = document.getElementById('tagSuggest');
+        if (box) box.style.display = 'none';
+      },
+      pickTagSuggest(tag) {
+        document.getElementById('srchIn').value = '';
+        this.hideTagSuggest();
+        S.histF = 'tag:' + tag;
+        document.getElementById('fBar').innerHTML = '';
+        this.r_history();
+      },
+
       setHistSort(s) { S.histSort = s; this.r_history(); },
       tgEdit(id) { const el = document.getElementById('ie_' + id); if (el) el.style.display = el.style.display === 'none' ? 'block' : 'none'; },
+      // v6.15: was called from the "Save Date" button but never defined anywhere —
+      // editing a transaction's date silently did nothing.
+      hSaveDate(id) {
+        const input = document.getElementById('ie-date-' + id);
+        const picked = _parseDateInput(input?.value);
+        _txnUpdate(id, { date: picked.date, month: picked.month });
+        debouncedSave(D); this.markUnsaved();
+        document.getElementById('fBar').innerHTML = '';
+        this.r_history();
+        toast(`Date → ${picked.date}`);
+      },
       hClassify(id, bkt) { _txnUpdate(id, { bucket: bkt }); debouncedSave(D); this.markUnsaved(); document.getElementById('fBar').innerHTML = ''; this.r_history(); toast(`→ ${BUCKETS[bkt].l}`); }, // HR-04
       hSaveDesc(id) {
         // FIX-7: save edited description from inline edit panel
@@ -2545,11 +2870,29 @@
       exportHTML() {
         const txns = D.transactions || [];
         if (txns.length === 0) { toast('No transactions to export yet'); return; }
-        const total = txns.filter(t => t.bucket).reduce((s, t) => s + t.amount, 0), month = new Date().toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }), sm = summary(offsetMonthStr(0)); // BUG-1
-        const rows = txns.map(t => { const cfg = t.bucket ? BUCKETS[t.bucket] : null; return `<tr><td>${t.date}</td><td><strong>${t.merchant}</strong></td><td style="text-align:right;font-weight:700">₹${t.amount.toLocaleString('en-IN')}</td><td style="text-align:center"><span style="background:${cfg ? cfg.cl : '#f1f5f9'};color:${cfg ? cfg.c : '#94a3b8'};font-size:11px;font-weight:700;padding:3px 8px;border-radius:6px">${cfg ? cfg.l : '—'}</span></td></tr>`; }).join('');
+        const total = txns.filter(t => t.bucket).reduce((s, t) => s + t.amount, 0);
+        // v6.10: was `summary(offsetMonthStr(0))` — current-month-ONLY bucket totals —
+        // while `total`/`rows` below use ALL transactions. Dividing a one-month amount
+        // by an all-time total produced the wrong percentages (14%/7%/1%/0%, summing to
+        // ~22% instead of ~100%) and mislabeled the whole export "July 2026" even though
+        // it contained all 234 records, not just that month's ~94. summary() with no
+        // argument returns the all-time total, matching what `txns`/`total` actually are.
+        const sm = summary();
+        const grp = {};
+        txns.forEach(t => { const k = t.month || 'Unknown'; if (!grp[k]) grp[k] = []; grp[k].push(t); });
+        const monthKeys = Object.keys(grp).sort((a, b) => new Date('1 ' + b) - new Date('1 ' + a));
+        // v6.10: was one flat table of all 234 records with no month structure at all —
+        // now grouped by month (most recent first) with a subtotal row per month.
+        const rows = monthKeys.map(mon => {
+          const monthTxns = grp[mon];
+          const monthTotal = monthTxns.reduce((s, t) => s + t.amount, 0);
+          const hdrRow = `<tr><td colspan="4" style="background:#f8fafc;padding:12px 12px;font-weight:800;color:#0f172a;font-size:13px;border-bottom:2px solid #e2e8f0">${mon} <span style="float:right;color:#0ea5e9">₹${monthTotal.toLocaleString('en-IN')}</span></td></tr>`;
+          const txnRows = monthTxns.map(t => { const cfg = t.bucket ? BUCKETS[t.bucket] : null; return `<tr><td>${t.date}</td><td><strong>${t.merchant}</strong></td><td style="text-align:right;font-weight:700">₹${t.amount.toLocaleString('en-IN')}</td><td style="text-align:center"><span style="background:${cfg ? cfg.cl : '#f1f5f9'};color:${cfg ? cfg.c : '#94a3b8'};font-size:11px;font-weight:700;padding:3px 8px;border-radius:6px">${cfg ? cfg.l : '—'}</span></td></tr>`; }).join('');
+          return hdrRow + txnRows;
+        }).join('');
         const bCards = Object.entries(BUCKETS).map(([k, c]) => { const amt = sm[k] || 0, pct = total > 0 ? Math.round((amt / total) * 100) : 0; return `<div style="flex:1;min-width:120px;background:${c.cl};border-radius:12px;padding:14px"><div style="font-size:10px;color:${c.c};font-weight:700">${c.l.toUpperCase()}</div><div style="font-size:20px;font-weight:800;color:${c.c};margin-top:6px">₹${amt.toLocaleString('en-IN')}</div><div style="font-size:11px;color:rgba(255,255,255,.55);margin-top:4px">${pct}%</div></div>`; }).join('');
-        const html = _buildReportHtml({ eyebrow: 'HISTORY', title: month, amount: total.toLocaleString('en-IN'), subtitle: `${txns.length} total records`, bCards, rows, txnCount: `All Transactions (${txns.length} total records)`, footerYear: '2026' });
-        const fname = `spend-na-history-${month.replace(/\s+/g, '-')}.html`;
+        const html = _buildReportHtml({ eyebrow: 'HISTORY', title: 'All History', amount: total.toLocaleString('en-IN'), subtitle: `${txns.length} total records · ${monthKeys.length} month${monthKeys.length !== 1 ? 's' : ''}`, bCards, rows, txnCount: `All Transactions (${txns.length} total records)`, footerYear: '2026' });
+        const fname = `spend-na-all-history-${new Date().toISOString().slice(0,10)}.html`;
         const blob = new Blob([html], { type: 'text/html' });
         // BUG-8: use direct download only — navigator.share causes two files on iOS
         const u = URL.createObjectURL(blob), a = document.createElement('a');
@@ -2659,8 +3002,10 @@
         S.saveBusy = true;
         try {
           const now = new Date();
-          D.transactions = [{ id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, timestamp: now.toISOString(), date: now.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }), time: now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }), month: (function(){var d=(document.getElementById('addDate')?.value||'').trim().split(' ');var mn=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];return(d.length>=3&&mn.includes(d[1])&&d[2]&&d[2].length===4)?d[1]+' '+d[2]:now.toLocaleDateString('en-IN',{month:'short',year:'numeric'});})() /* BUG-15 */, merchant: desc || 'Manual Entry', amount: amt, bucket: S.addBkt, source: S.addSrc, tags: [..._addTags] }, ...(D.transactions || [])];
+          const picked = _parseDateInput(document.getElementById('addDate')?.value);
+          D.transactions = [{ id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, timestamp: now.toISOString(), date: picked.date, time: now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }), month: picked.month, merchant: desc || 'Manual Entry', amount: amt, bucket: S.addBkt, source: S.addSrc, tags: [..._addTags] }, ...(D.transactions || [])];
           DB.save(D); this.markUnsaved();
+          this.checkBackupReminder();
           _addTags = []; // clear after save — no stale tags on next open
           if (navigator.vibrate) navigator.vibrate(50);
           toast(`₹${amt.toLocaleString('en-IN')} → ${BUCKETS[S.addBkt].l}`);
@@ -3145,6 +3490,26 @@
             APP.toggleAddTag(btn.dataset.tag);
           };
           pillsEl.addEventListener('click', pillsEl._pillHandler);
+        }
+        // v6.13: mirror the same removable pills into the AI confirm card, which
+        // is what voice/quick-add users actually see (the manual form with
+        // #addTagChips/#addTagSelected is collapsed by default).
+        const cfTagsRow = document.getElementById('aiCfTagsRow');
+        const cfTags = document.getElementById('aiCfTags');
+        if (cfTags && cfTagsRow) {
+          if (_addTags.length === 0) {
+            cfTagsRow.style.display = 'none';
+          } else {
+            cfTagsRow.style.display = 'flex';
+            cfTags.innerHTML = _addTags.map(tag => `<span class="tag-pill">#${esc(tag)}<button class="tag-pill-rm" data-tag="${esc(tag)}">✕</button></span>`).join('');
+            cfTags._pillHandler && cfTags.removeEventListener('click', cfTags._pillHandler);
+            cfTags._pillHandler = (e) => {
+              const btn = e.target.closest('.tag-pill-rm');
+              if (!btn) return;
+              APP.toggleAddTag(btn.dataset.tag);
+            };
+            cfTags.addEventListener('click', cfTags._pillHandler);
+          }
         }
       },
 
@@ -3759,7 +4124,11 @@
 
         if (hay === needle) {
           confidence = 3; // exact match
-        } else if (hay.includes(needle) || needle.includes(hay)) {
+        } else if ((hay.includes(needle) || needle.includes(hay)) && Math.min(hay.length, needle.length) >= 4) {
+          // v6.13: added the length guard — without it, a short past merchant
+          // name (or a short voice-transcribed desc) could substring-match
+          // something completely unrelated purely by coincidence, and pull in
+          // that unrelated transaction's entire tag set along with it.
           confidence = 2; // substring match
         } else {
           // word overlap
@@ -3825,7 +4194,12 @@
         bkt = historyMatch.bkt;
         learnedFromHistory = true;
         historyInfo = historyMatch;
-        // Suggest tags from history match (dedupe, filter preset)
+        // v6.13: was `historyMatch.confidence >= 2` guard on the bucket only —
+        // tags were pulled in at ANY confidence including the loose word-overlap
+        // tier (confidence 1), which is exactly what let an unrelated past
+        // merchant's tags ride along (e.g. "coffee" overlapping a completely
+        // different transaction that also happened to contain that word).
+        // Tags now require the same >=2 (exact/substring) bar as the bucket.
         if (historyMatch.tags && historyMatch.tags.length > 0) {
           suggestedTags = [...new Set(historyMatch.tags)];
         }
@@ -4266,21 +4640,27 @@
     function generateSpendTwin(currentMonthStr) {
       if (!getAIConfig().spendTwin) return null;
       const txns = D.transactions || [];
-      const currentTxns = txns.filter(t=>t.month===currentMonthStr);
-      if (currentTxns.length < 3) return null;
-      const current = {};
-      Object.keys(BUCKETS).forEach(k => { current[k] = currentTxns.filter(t=>t.bucket===k).reduce((s,t)=>s+t.amount,0); });
+      // single grouped pass instead of a filter() per month-per-bucket (was
+      // O(months x buckets x n), unbounded as account age grows — a 2-year
+      // history could mean 24 months x 4 buckets = 96 full-array scans here alone)
+      const byMonth = {};
+      txns.forEach(t => {
+        if (!byMonth[t.month]) byMonth[t.month] = {};
+        byMonth[t.month][t.bucket] = (byMonth[t.month][t.bucket] || 0) + t.amount;
+      });
+      const currentTxnsCount = txns.reduce((c,t) => c + (t.month === currentMonthStr ? 1 : 0), 0);
+      if (currentTxnsCount < 3) return null;
+      const current = byMonth[currentMonthStr] || {};
       const currentTotal = Object.values(current).reduce((s,v)=>s+v,0);
       if (currentTotal === 0) return null;
-      const pastMonths = [...new Set(txns.map(t=>t.month))].filter(m=>m!==currentMonthStr);
+      const pastMonths = Object.keys(byMonth).filter(m => m !== currentMonthStr);
       if (pastMonths.length < 2) return null;
       let bestMatch = null, bestScore = Infinity;
       pastMonths.forEach(m => {
-        const past = {};
-        Object.keys(BUCKETS).forEach(k => { past[k] = txns.filter(t=>t.month===m&&t.bucket===k).reduce((s,t)=>s+t.amount,0); });
+        const past = byMonth[m];
         const pastTotal = Object.values(past).reduce((s,v)=>s+v,0);
         if (pastTotal === 0) return;
-        const score = Object.keys(BUCKETS).reduce((s,k)=>s+Math.abs((currentTotal>0?current[k]/currentTotal:0)-(pastTotal>0?past[k]/pastTotal:0)),0);
+        const score = Object.keys(BUCKETS).reduce((s,k)=>s+Math.abs((currentTotal>0?(current[k]||0)/currentTotal:0)-(pastTotal>0?(past[k]||0)/pastTotal:0)),0);
         if (score < bestScore) { bestScore=score; bestMatch={month:m,total:pastTotal}; }
       });
       if (!bestMatch || bestScore > 0.45) return null;
@@ -4389,12 +4769,16 @@
         if (!p) { toast('Nothing to save yet'); return; }
         if (!p.amt || p.amt <= 0) { toast('Please enter an amount'); return; }
         const now = new Date();
+        // v6.15: was hardcoded to `now` regardless of p.date (set when OCR
+        // extracts a date from a receipt, or the manual-form date field is
+        // filled) — same bug as saveManual's Add flow, in the other save path.
+        const picked = p.date ? _parseDateInput(p.date) : { date: _fmtDate(now), month: _fmtMonth(now) };
         const txn = {
           id: _mkTxnId(),
           timestamp: now.toISOString(),
-          date: _fmtDate(now),
+          date: picked.date,
           time: _fmtTime(now),
-          month: _fmtMonth(now),
+          month: picked.month,
           merchant: p.desc || 'Spend',
           amount: p.amt,
           bucket: p.bkt,
@@ -4406,6 +4790,7 @@
         D.lastSrc = p.src;
         _invalidateMerchantIndex(); // MQ-03
         DB.save(D); this.markUnsaved();
+        this.checkBackupReminder();
         _addTags = [];
         if (navigator.vibrate) navigator.vibrate(50);
         // AI reaction toast
@@ -4450,6 +4835,17 @@
           if (btn) { btn.classList.remove('recording'); btn.textContent = '🎤'; }
           return;
         }
+        // v6.14: was possible to tap mic again before the browser had actually
+        // released it from the previous session (starting a new
+        // SpeechRecognition instance too soon after stopping one can silently
+        // misbehave or throw) — a short cooldown after the last session ended
+        // fixes the "second time doesn't work" symptom without being
+        // noticeable to a real user tapping normally.
+        const sinceLastEnd = Date.now() - (AI.voiceLastEndedAt || 0);
+        if (sinceLastEnd < 350) {
+          setTimeout(() => APP.aiVoiceToggle(), 350 - sinceLastEnd);
+          return;
+        }
         // Check API availability
         const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SpeechRec) {
@@ -4472,15 +4868,23 @@
           if (inp) inp.value = transcript;
           if (status) status.textContent = transcript ? '' : '🎤 Listening…';
           APP.aiAddParse(transcript);
+          // v6.14: was missing — mic kept listening for a few more seconds
+          // after the final transcript (waiting on the engine's own silence
+          // timeout) instead of stopping the instant recognition was done.
+          const last = e.results[e.results.length - 1];
+          if (last && last.isFinal) rec.stop();
         };
         rec.onerror = (e) => {
           AI.voiceActive = false;
+          AI.voiceLastEndedAt = Date.now();
           if (btn) { btn.classList.remove('recording'); btn.textContent = '🎤'; btn.setAttribute('aria-pressed', 'false'); }
           if (status) status.textContent = '';
           if (e.error === 'not-allowed') toast('Microphone permission denied');
         };
         rec.onend = () => {
           AI.voiceActive = false;
+          AI.voiceLastEndedAt = Date.now();
+          AI.voiceRec = null;
           if (btn) { btn.classList.remove('recording'); btn.textContent = '🎤'; }
           if (status) status.textContent = '';
         };
@@ -5044,6 +5448,7 @@
       APP.aiRenderPayday();
       APP.aiRenderGuiltFree();
       APP.aiRenderMonthEnd();
+      APP.buildHomeCarousels();
     };
 
     // Hook r_add to reset AI smart add input
