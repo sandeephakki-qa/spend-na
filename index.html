@@ -22,11 +22,20 @@
                   js/bal/ai-insights/{forecast,insight-generation,budget-suggestions,
                   digest-and-alerts,parsing}.js,
                   js/ui/common/{render,swipe-actions}.js; sw.js,
-                  manifest.json, icon-192.png,
-                  icon-512.png, .nojekyll stay at repo root (sw.js MUST stay at root —
-                  its registration scope can only be as broad as its own directory,
-                  moving it into js/ would silently limit the service worker to
-                  js/* and break offline support for the rest of the app)
+                  manifest.json, .nojekyll stay at repo root (sw.js MUST stay
+                  at root — its registration scope can only be as broad as
+                  its own directory, moving it into js/ would silently limit
+                  the service worker to js/* and break offline support for
+                  the rest of the app); img/{icon,icon-192,icon-512}.png —
+                  moved off repo root into img/ (explicit user request,
+                  outside the v6.19 restructure's original scope, which had
+                  left this "unchanged" for a later pass); manifest.json's
+                  icon "src" paths updated to img/icon-192.png /
+                  img/icon-512.png to match — confirmed no other file
+                  references these by path (index.html's favicon/
+                  apple-touch-icon <link> tags use inline base64 data URIs,
+                  not file paths, so they're unaffected; sw.js doesn't
+                  reference icon paths either, it only precaches './')
   HOST:           GitHub Pages — git push = deployed
   SCHEMA_VERSION: 2
   SW_CACHE:       sn-v27
@@ -247,6 +256,34 @@
 10. GOTCHAS
     Every bug fixed adds one line. This list only grows. Never remove.
 
+  tag-registry   BUGFIX (post-restructure, explicit user request, NOT part
+                 of the v6.19 reorg's zero-behavior-change promise):
+                 migrateTagsToRegistry() used to run at app.js module-load
+                 time, before D was ever populated (D only gets set inside
+                 launch()'s call chain) — confirmed via real-user-data
+                 testing (387 real transactions) that this made the call a
+                 permanent no-op on every single page load: it always saw
+                 D===null, found zero tags, but still set
+                 registry._migrated=true, permanently blocking any future
+                 real attempt via the function's own idempotency guard.
+                 Same bug confirmed present in the pristine pre-restructure
+                 original (line ~5569 vs ~5754) — not introduced by any
+                 batch. Fixed two ways: (1) moved the call from module-load
+                 time into APP.launch() — the one checkpoint every boot
+                 path (existing user, new user onboarding, password
+                 unlock, file restore) funnels through only after D is
+                 genuinely populated; (2) the guard itself
+                 (js/dal/common/storage.js) now checks
+                 `_migrated && tags.length > 0` instead of just
+                 `_migrated`, so devices that already have the poisoned
+                 registry saved (real risk — this bug has likely been live
+                 for existing users) self-heal on their next launch rather
+                 than staying stuck forever. Verified against real data:
+                 fresh-install seeds 37 real tags correctly; a simulated
+                 poisoned registry self-heals to the same 37; repeat calls
+                 are idempotent (no duplication); a genuinely tag-free
+                 user's registry stays stable at 0 with no infinite
+                 re-scan risk.
   restructure    v6.19-restructure: DAL batch 1 (per spend-na-restructure.md)
                  moved isStorageAvailable/migrateData/SCHEMA_VERSION/
                  _loadTagRegistry/_saveTagRegistry/pruneOldTags to

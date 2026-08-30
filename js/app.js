@@ -668,6 +668,11 @@
         this.go('home');
         this.startBanner();
         this.initFocusMode();
+        // Seed tag registry from existing transaction history (runs once —
+        // migrateTagsToRegistry's own registry._migrated guard handles
+        // idempotency across every call to launch()). Moved here from
+        // module-load time — see the bugfix comment above _guardAPP(APP).
+        try { migrateTagsToRegistry(); } catch(e) { console.warn("[catch]", e); }
         setTimeout(() => this._checkBrowserNudge(), 800);
         setTimeout(() => this._check7DayBackupWarning(), 2200);
       },
@@ -4161,8 +4166,17 @@
 
     _guardAPP(APP);
     _installAIMethods();
-    // Seed tag registry from existing transaction history (runs once)
-    try { migrateTagsToRegistry(); } catch(e) { console.warn("[catch]", e); }
+    // BUGFIX (post-restructure, explicit user request — NOT part of the
+    // v6.19 reorg, which promised zero behavior change): migrateTagsToRegistry()
+    // used to run here, at module-load time, before D is ever populated
+    // (D only gets set inside launch()'s call chain, which fires later).
+    // Confirmed via real-user-data testing that this made the call a
+    // permanent no-op — it always saw D===null, found zero tags, but still
+    // set registry._migrated=true, which blocked every future real attempt
+    // via the function's own idempotency guard. Moved into launch() (see
+    // below) — the one checkpoint every boot path (existing user, new user
+    // onboarding, password unlock, file restore) funnels through only
+    // after D is genuinely populated.
 
     // Hook r_home to also render AI cards
     const _origRHome = APP.r_home.bind(APP);

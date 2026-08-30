@@ -113,7 +113,19 @@
     function migrateTagsToRegistry() {
       // Run once: scan all transactions and seed registry with existing custom tags
       const registry = _loadTagRegistry();
-      if (registry._migrated) return;
+      // BUGFIX (post-restructure, explicit user request): the pre-existing
+      // call site ran this at module-load time, before D existed, so every
+      // real user's registry got poisoned with _migrated=true + tags:[]
+      // on their very first page load, ever — confirmed via real-user-data
+      // testing. Moving the call into launch() (js/app.js) fixes it for
+      // NEW installs, but existing devices already have that poisoned
+      // state saved. Heuristic to self-heal: an already-"migrated"
+      // registry with zero tags is indistinguishable from the broken
+      // state (a legitimately tag-free user also has zero tags) — so
+      // re-running the scan in that case is a safe, idempotent no-op for
+      // genuinely tag-free users, and a real fix for poisoned ones. Once
+      // any tag exists, _migrated blocks re-scans normally.
+      if (registry._migrated && registry.tags.length > 0) return;
       const now = Date.now();
       const txns = (D && D.transactions) ? D.transactions : [];
       for (const t of txns) {
