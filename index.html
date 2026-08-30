@@ -12,16 +12,24 @@
 
 1. IDENTITY
   APP:            Spend-na
-  VERSION:        v6.17
+  VERSION:        v6.19
   FILE:           index.html — companion files now organized into css/styles.css,
-                  js/app.js, js/env-config.js; sw.js, manifest.json, icon-192.png,
+                  js/app.js (type="module"), js/env-config.js,
+                  js/core/{state,app-init}.js (app-init.js also type="module"),
+                  js/dal/common/{storage,auth}.js,
+                  js/utils/utils.js,
+                  js/bal/common/{formatters,merchant-matching,duplicate-detection}.js,
+                  js/bal/ai-insights/{forecast,insight-generation,budget-suggestions,
+                  digest-and-alerts,parsing}.js,
+                  js/ui/common/{render,swipe-actions}.js; sw.js,
+                  manifest.json, icon-192.png,
                   icon-512.png, .nojekyll stay at repo root (sw.js MUST stay at root —
                   its registration scope can only be as broad as its own directory,
                   moving it into js/ would silently limit the service worker to
                   js/* and break offline support for the rest of the app)
   HOST:           GitHub Pages — git push = deployed
   SCHEMA_VERSION: 2
-  SW_CACHE:       sn-v25
+  SW_CACHE:       sn-v27
   APP_VER (SW):   6.15 — bump this AND sw.js's APP_VER together on every release, or stale-SW toast never fires (NEW-002)
   LS_KEY:         sn_v4
 
@@ -238,6 +246,126 @@
 
 10. GOTCHAS
     Every bug fixed adds one line. This list only grows. Never remove.
+
+  restructure    v6.19-restructure: DAL batch 1 (per spend-na-restructure.md)
+                 moved isStorageAvailable/migrateData/SCHEMA_VERSION/
+                 _loadTagRegistry/_saveTagRegistry/pruneOldTags to
+                 js/dal/common/storage.js, and md5/hashPw to
+                 js/dal/common/auth.js — plain classic scripts (NOT ES
+                 modules yet), loaded before app.js, same global scope.
+                 Batch 2 moved D/S (central state) to js/core/state.js,
+                 same approach. Batch 3 moved LS/DB/SRC_DB/SHARD/
+                 debouncedSave/_commitSave/migrateTagsToRegistry to
+                 storage.js — these needed D (state.js), so were
+                 deferred until batch 2 landed. Batch 3's first attempt
+                 wrongly deleted the AI_CONFIG_DEFAULT/FLAG_DEFAULTS/
+                 FLAGS block along with LS→SHARD (line-range deletion
+                 was too broad); caught by cross-checking every
+                 original top-level declaration name against the new
+                 file set, and fixed before this report — FLAGS stays
+                 in app.js, not DAL. Batch 4 moved _txnUpdate/_txnDelete
+                 to storage.js (pure D mutation, no DOM — simpler than
+                 doc's "mixed concern" prediction, no split needed).
+                 Batch 5: js/bal/common/formatters.js (fmt/fmtF/fmtINR/
+                 parseINR/_fmtDate/_fmtMonth/_fmtTime/offsetMonthStr/
+                 offsetMonthLong). Batch 6: js/bal/common/
+                 merchant-matching.js + duplicate-detection.js —
+                 deviated from doc's file split by keeping
+                 _computeNormalizeConflicts with merchant-matching
+                 (tightly coupled to _levenshtein/_normMerchantKey
+                 right next to it). Batch 7: full js/bal/ai-insights/
+                 (forecast/insight-generation/budget-suggestions/
+                 digest-and-alerts/parsing.js, 20 functions) — doc
+                 hypothesized "getMonthEndWarnings", real name is
+                 "_getMonthEndWarnings", used the real name. Batch 8:
+                 js/ui/common/render.js (fmtHero/avHTML/ico/modal +
+                 safeModal/userModal bundled in as trivial modal()
+                 wrappers, + rHist/rHistDebounced) and swipe-actions.js
+                 — initSwipeActions was an anonymous IIFE inlined at
+                 its one call site inside r_history(); converted to a
+                 named top-level function with an explicit call site,
+                 same runtime behavior. Every batch verified with
+                 node --check plus a mechanical cross-check (every
+                 top-level name in the pristine original app.js
+                 accounted for exactly once across the new file set —
+                 catches both missing and duplicated declarations).
+                 MODULE MAP line numbers below are now stale for
+                 everything after this point in app.js until the full
+                 restructure completes and line numbers are
+                 re-verified. Batch 9 moved the boot-sequence tail
+                 (pinch-zoom guard, window.onerror/unhandledrejection,
+                 Escape-closes-modal, APP.boot() call, swipe-back-nav)
+                 to js/core/app-init.js — UNLIKE every other extracted
+                 file, this one loads AFTER app.js (needs APP to exist
+                 at top-level script time). CAVEAT: the Node-based
+                 smoke test hit a real limitation here — require()
+                 isolates each file's scope in Node, so it can't
+                 validate that APP is visible to app-init.js the way
+                 real classic <script> tags share one global lexical
+                 scope in an actual browser. The smoke test only ever
+                 validated each file's own top-level execution, not
+                 true cross-file resolution — the static name
+                 cross-check (which passed clean, every batch) is what
+                 actually validates that. Real browser testing is
+                 still required, as flagged since batch 1. Batch 10
+                 moved esc/DEBUG/log/_safeGet/_guardAPP to
+                 js/utils/utils.js — cross-cutting, used by all layers,
+                 per doc's utils/ guidance. Loads first among extracted
+                 files (before core/state.js) since it has zero
+                 dependencies beyond window.ENV, already set by
+                 env-config.js. Batch 11 converted app.js + app-init.js
+                 to type="module" (doc's literal "Import path
+                 mechanics" step 1) — the last named item in the
+                 restructure plan. IMPORTANT DEVIATION: did NOT convert
+                 every extracted file (utils/core/dal/bal/ui) to real
+                 import/export — they stay classic scripts, unchanged.
+                 Two hard blockers made a full import/export graph
+                 unsafe to force through blindly: (1) D is reassigned
+                 (`D = x`) 11x in app.js, and ES modules forbid
+                 reassigning an imported binding — would need every
+                 D-reassignment site rewritten through a setter, a
+                 mechanical but wide-reaching change with zero way to
+                 verify here; (2) DAL/BAL files call UI-layer functions
+                 at runtime (toast/APP/BUCKETS/getAIConfig, still in
+                 app.js) — importing those into DAL/BAL would both
+                 violate the doc's own "DAL never imports UI" rule and
+                 create circular imports (app.js needs DB from
+                 storage.js; storage.js would need toast from app.js).
+                 Real fix for (2) is extracting those UI-adjacent
+                 globals into their own files first — future work, not
+                 forced through now. What WAS verified safe: a module
+                 script's outer scope still resolves classic-script
+                 globals via ordinary scope-chain fallthrough (spec-
+                 correct — modules' outer environment IS the shared
+                 global environment classic scripts populate) — so
+                 app.js-as-module keeps reading/reassigning D, S, DB,
+                 esc, etc. from the still-classic files with ZERO
+                 import statements needed, and zero risk added on that
+                 front. The one real correctness gap introduced by the
+                 module conversion: APP, toast, and _fmtAmtLive (still
+                 declared IN app.js, module-scoped now) became invisible
+                 to inline onclick/onfocus/onblur HTML attributes and to
+                 app-init.js — fixed with explicit `window.APP=APP;
+                 window.toast=toast; window._fmtAmtLive=_fmtAmtLive;` at
+                 the end of app.js. parseINR/fmtINR/rHistDebounced
+                 needed no such fix — they live in files that stayed
+                 classic scripts. Verified: node --check on both files;
+                 a full strict-mode reparse via `new Function('"use
+                 strict";'+src)` on both (modules always run strict —
+                 this catches with()/octal-literal/duplicate-param
+                 class issues, all clean); grep-audit of every inline
+                 HTML handler confirmed no other bare (non-APP.,
+                 non-window-exposed) function calls exist beyond the 4
+                 already known; CSP's script-src 'self' already covers
+                 same-origin type="module" (no meta tag change needed,
+                 confirmed by inspection, not by a real browser — see
+                 below). NOT verified, cannot be from this sandbox:
+                 actual browser execution of the module boundary itself
+                 (Node's require() isolates file scope and can't emulate
+                 browser classic-script/module scope-sharing — see
+                 batch 9's note). This is the one deferred risk flagged
+                 since batch 1 that a real browser must confirm before
+                 shipping.
 
   selSrc        inline styles not CSS class — changes must be in JS not CSS
   tags          may be absent on v1 records — always t.tags || []
@@ -679,10 +807,10 @@
 
         <!-- Collapsible trust details -->
         <div id="trustAccordion" style="margin: 0 0 16px">
-          <div onclick="APP.toggleTrustAccordion()"
+          <div onclick="APP.toggleTrustAccordion()" onkeydown="APP.a11yActivate(event)" role="button" tabindex="0" aria-expanded="false" aria-controls="trustDetails"
             style="display:flex;justify-content:space-between;align-items:center;padding:14px 20px;background:rgba(255,255,255,.08);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:12px;cursor:pointer;border:1px solid rgba(255,255,255,.14)">
             <span class="txt-label-w">How does this work? ›</span>
-            <span id="trustToggleIcon" style="font-size:12px;color:#0ea5e9;font-weight:700">expand</span>
+            <span id="trustToggleIcon" style="font-size:12px;color:var(--tealD);font-weight:700">expand</span>
           </div>
           <div id="trustDetails"
             style="display:none;margin-top:8px;flex-direction:column;gap:0;background:rgba(255,255,255,.06);border-radius:12px;border:1px solid rgba(255,255,255,.12);overflow:hidden">
@@ -758,8 +886,8 @@
         <button class="trust-cta" onclick="APP.trustAccepted()">
           I understand — Let's begin →
         </button>
-        <button onclick="APP.trustSkip()"
-          style="width:100%;background:rgba(56,189,248,.25);backdrop-filter:blur(12px);border:1px solid rgba(56,189,248,.40);border-radius:12px;padding:14px;font-size:14px;font-weight:700;color:#7dd3fc;cursor:pointer;margin-top:10px;font-family:var(--ff)">
+        <button onclick="APP.trustSkip()" class="trust-skip-btn"
+          style="width:100%;background:rgba(56,189,248,.25);backdrop-filter:blur(12px);border:1px solid rgba(56,189,248,.40);border-radius:12px;padding:14px;font-size:14px;font-weight:700;color:var(--tealM);cursor:pointer;margin-top:10px;font-family:var(--ff)">
           📂 Already have an account? Load my data file
         </button>
 
@@ -786,7 +914,7 @@
         <button class="lk-forgot" onclick="APP.showForgot()">Forgot password?</button>
         <div class="lk-hint">🔒 Your data stays only on this device<br>No server · No cloud · No tracking<br>© Sandeep
           Hakki · hakki.in<br><br>
-          <span style="color:var(--teal);font-size:11px;font-weight:600;cursor:pointer" onclick="APP.showTrustAgain()">
+          <span class="trust-why-link" style="color:var(--teal);font-size:11px;font-weight:600;cursor:pointer" onclick="APP.showTrustAgain()">
             Why should I trust this app?
           </span>
         </div>
@@ -826,7 +954,7 @@
           <div class="fg-warn-text">Without your data file, the password cannot be recovered. You can clear all data and
             start fresh.<br><br>
             <button onclick="APP.clearAllFresh()"
-              style="font-size:12px;color:#dc2626;font-weight:700;background:none;border:none;cursor:pointer;text-decoration:underline">Clear
+              style="font-size:12px;color:var(--err);font-weight:700;background:none;border:none;cursor:pointer;text-decoration:underline">Clear
               everything and start fresh</button>
           </div>
         </div>
@@ -844,7 +972,22 @@
           <div class="ob-sub">Your money mirror. Let's set you up once.</div>
         </div>
 
-        <div class="ob-photo" id="obPhoto" onclick="APP.pickPhoto('ob')">
+        <!-- BUG-028: onboarding was a single undifferentiated form with no
+             visual structure or sense of progress. Split into 3 labeled
+             sections (still one scroll, no page nav — least risk to the
+             existing validation/submit flow) with a step icon each and a
+             dot tracker that fills in as required fields are completed. -->
+        <div class="ob-progress" id="obProgress">
+          <div class="ob-prog-step"><div class="ob-prog-dot" id="obProgDot0">1</div><span>About you</span></div>
+          <div class="ob-prog-line"></div>
+          <div class="ob-prog-step"><div class="ob-prog-dot" id="obProgDot1">2</div><span>Your role</span></div>
+          <div class="ob-prog-line"></div>
+          <div class="ob-prog-step"><div class="ob-prog-dot" id="obProgDot2">3</div><span>Secure it</span></div>
+        </div>
+
+        <div class="ob-section-hdr"><span class="ob-section-ic">👤</span><span>About you</span></div>
+
+        <div class="ob-photo" id="obPhoto" onclick="APP.pickPhoto('ob')" onkeydown="APP.a11yActivate(event)" role="button" tabindex="0" aria-label="Add photo">
           <span style="font-size:28px;color:var(--fog)">◉</span>
           <span style="font-size:10px;color:var(--slate)">Add photo</span>
         </div>
@@ -863,6 +1006,7 @@
           <label class="fg-lbl" for="obCity">YOUR CITY</label>
           <input class="fg-in" id="obCity" type="text" inputmode="text" placeholder="e.g. Bengaluru">
         </div>
+        <div class="ob-section-hdr"><span class="ob-section-ic">🎯</span><span>Your role</span></div>
         <div class="fg-grp">
           <label class="fg-lbl">I AM A... *</label>
           <div class="roles" id="obRoles"></div>
@@ -872,6 +1016,7 @@
           <textarea class="fg-in fg-ta" id="obQuote" placeholder="Something that motivates you..."></textarea>
         </div>
 
+        <div class="ob-section-hdr"><span class="ob-section-ic">🔐</span><span>Secure it</span></div>
         <div class="ob-pw-box">
           <div class="ob-pw-note">🔐 Set a password — only you can unlock this app on any device.</div>
           <div class="pw-row">
@@ -908,7 +1053,7 @@
               <div class="tb-name" id="tbName">Friend</div>
               <div class="tb-role" id="tbRole"></div>
             </div>
-            <div class="tb-av" id="tbAv" onclick="APP.go('settings')"></div>
+            <div class="tb-av" id="tbAv" onclick="APP.go('settings')" onkeydown="APP.a11yActivate(event)" role="button" tabindex="0" aria-label="Open Settings"></div>
           </div>
           <div class="qt-box">
             <div class="qt-bar"></div>
@@ -947,20 +1092,20 @@
             </div>
             <!-- IMP-1: Payday Mode card -->
             <div id="aiPaydayCard" style="display:none;padding:14px 16px;border-radius:var(--r);background:var(--tealL);border:1.5px solid var(--tealM)">
-              <div style="font-size:10px;font-weight:700;color:var(--tealD);letter-spacing:1.5px;margin-bottom:6px">💰 PAYDAY MODE</div>
-              <div id="aiPaydayText" style="font-size:14px;font-weight:700;color:var(--tealD)"></div>
-              <div id="aiPaydaySub" style="font-size:12px;color:var(--teal);margin-top:3px"></div>
+              <div class="ai-hc-eyebrow" style="font-size:10px;font-weight:700;color:var(--tealD);letter-spacing:1.5px;margin-bottom:6px">💰 PAYDAY MODE</div>
+              <div id="aiPaydayText" class="ai-hc-text" style="font-size:14px;font-weight:700;color:var(--tealD)"></div>
+              <div id="aiPaydaySub" class="ai-hc-sub" style="font-size:12px;color:var(--teal);margin-top:3px"></div>
             </div>
             <!-- IMP-2: Guilt-Free Day card -->
-            <div id="aiGuiltFreeCard" style="display:none;padding:14px 16px;border-radius:var(--r);background:#f0fdf4;border:1.5px solid #bbf7d0">
-              <div style="font-size:10px;font-weight:700;color:#15803d;letter-spacing:1.5px;margin-bottom:4px">🌿 GUILT-FREE STREAK</div>
-              <div id="aiGuiltFreeText" style="font-size:14px;font-weight:700;color:#15803d"></div>
+            <div id="aiGuiltFreeCard" style="display:none;padding:14px 16px;border-radius:var(--r);background:var(--necL);border:1.5px solid var(--necM)">
+              <div class="ai-hc-eyebrow" style="font-size:10px;font-weight:700;color:var(--nec);letter-spacing:1.5px;margin-bottom:4px">🌿 GUILT-FREE STREAK</div>
+              <div id="aiGuiltFreeText" class="ai-hc-text" style="font-size:14px;font-weight:700;color:var(--nec)"></div>
             </div>
             <!-- IMP-5: Month-End Warning card -->
-            <div id="aiMonthEndCard" style="display:none;padding:14px 16px;border-radius:var(--r);background:#fff7ed;border:1.5px solid #fed7aa">
-              <div style="font-size:10px;font-weight:700;color:#c2410c;letter-spacing:1.5px;margin-bottom:6px">⚠️ MONTH-END CHECK</div>
-              <div id="aiMonthEndText" style="font-size:13px;color:#9a3412;line-height:1.6"></div>
-              <button onclick="document.getElementById('aiMonthEndCard').style.display='none';try{localStorage.setItem('sn_monthend_warned',JSON.stringify({month:new Date().toLocaleDateString('en-IN',{month:'short',year:'numeric'}),dismissed:true}))}catch(e){}APP.buildHomeCarousels();" style="margin-top:8px;font-size:11px;font-weight:700;color:#c2410c;background:none;border:none;cursor:pointer;padding:0;font-family:var(--ff)">Dismiss ×</button>
+            <div id="aiMonthEndCard" style="display:none;padding:14px 16px;border-radius:var(--r);background:var(--cftL);border:1.5px solid var(--cftM)">
+              <div class="ai-hc-eyebrow" style="font-size:10px;font-weight:700;color:var(--cft);letter-spacing:1.5px;margin-bottom:6px">⚠️ MONTH-END CHECK</div>
+              <div id="aiMonthEndText" class="ai-hc-text-sm" style="font-size:13px;color:var(--cft);line-height:1.6"></div>
+              <button onclick="document.getElementById('aiMonthEndCard').style.display='none';try{localStorage.setItem('sn_monthend_warned',JSON.stringify({month:new Date().toLocaleDateString('en-IN',{month:'short',year:'numeric'}),dismissed:true}))}catch(e){}APP.buildHomeCarousels();" class="ai-hc-dismiss" style="margin-top:8px;font-size:11px;font-weight:700;color:var(--cft);background:none;border:none;cursor:pointer;padding:0;font-family:var(--ff)">Dismiss ×</button>
             </div>
             <div class="h-hero" id="hHero"></div>
             <div class="h-body fade-up" id="hBody"></div>
@@ -972,8 +1117,8 @@
           <div
             style="background:rgba(255,255,255,.08);backdrop-filter:blur(24px) saturate(1.8);-webkit-backdrop-filter:blur(24px) saturate(1.8);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0;box-shadow:var(--sh)">
             <div>
-              <div style="font-size:22px;font-weight:800;color:var(--ink)">Insights</div>
-              <div style="font-size:11px;color:var(--slate);margin-top:1px" id="insightsSub"></div>
+              <div class="hdr-title-lg" style="font-size:22px;font-weight:800;color:var(--ink)">Insights</div>
+              <div class="hdr-sub-lg" style="font-size:11px;color:var(--slate);margin-top:1px" id="insightsSub"></div>
             </div>
             <div style="font-size:20px">◈</div>
           </div>
@@ -985,8 +1130,8 @@
           <div
             style="background:rgba(255,255,255,.08);backdrop-filter:blur(24px) saturate(1.8);-webkit-backdrop-filter:blur(24px) saturate(1.8);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0">
             <div>
-              <div style="font-size:22px;font-weight:800;color:var(--ink)">My Month</div>
-              <div style="font-size:11px;color:var(--slate);margin-top:1px" id="mmSub"></div>
+              <div class="hdr-title-lg" style="font-size:22px;font-weight:800;color:var(--ink)">My Month</div>
+              <div class="hdr-sub-lg" style="font-size:11px;color:var(--slate);margin-top:1px" id="mmSub"></div>
             </div>
             <button onclick="APP.shareMonth()"
               style="font-size:12px;font-weight:700;color:var(--teal);background:none;border:none;cursor:pointer">Share
@@ -1089,7 +1234,7 @@
               </div>
             </div>
             <button class="ai-save-btn" id="aiSaveBtn" style="display:none" onclick="APP.aiSaveConfirmed()">✅ Save Spend</button>
-            <div class="ai-manual-toggle" id="aiManualToggle" onclick="APP.aiToggleManual()">or <span>add manually ↓</span></div>
+            <div class="ai-manual-toggle" id="aiManualToggle" onclick="APP.aiToggleManual()" onkeydown="APP.a11yActivate(event)" role="button" tabindex="0">or <span>add manually ↓</span></div>
 
             <!-- MANUAL FORM (collapsible) -->
             <div id="aiManualForm" style="display:none">
@@ -1143,7 +1288,7 @@
             </div>
             <!-- IMP-2: sticky thumb-reachable Save button -->
             <div style="padding:16px;padding-bottom:calc(16px + env(safe-area-inset-bottom,0px));margin-top:8px">
-              <button id="addSave" onclick="APP.saveManual()" disabled
+              <button id="addSave" class="add-save-btn" onclick="APP.saveManual()" disabled
                 style="width:100%;padding:16px;font-size:17px;font-weight:700;background:var(--teal);color:#fff;border:none;border-radius:var(--r);cursor:pointer;opacity:.3;font-family:var(--ff);transition:opacity .15s">
                 Save Spend
               </button>
@@ -1187,8 +1332,8 @@
           <div
             style="background:rgba(255,255,255,.08);backdrop-filter:blur(24px) saturate(1.8);-webkit-backdrop-filter:blur(24px) saturate(1.8);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0;box-shadow:var(--sh)">
             <div>
-              <div style="font-size:22px;font-weight:800;color:var(--ink)">Sources</div>
-              <div style="font-size:11px;color:var(--slate);margin-top:1px" id="sourcesSub">Where your money comes from
+              <div class="hdr-title-lg" style="font-size:22px;font-weight:800;color:var(--ink)">Sources</div>
+              <div class="hdr-sub-lg" style="font-size:11px;color:var(--slate);margin-top:1px" id="sourcesSub">Where your money comes from
               </div>
             </div>
             <!-- BUG-13: multiple sources allowed - can tap Add multiple times -->
@@ -1205,7 +1350,7 @@
       <div id="smartBanner" style="display:none">
         <div class="sbn-dot" id="sbnDot"></div>
         <div class="sbn-text" id="sbnText"></div>
-        <div class="sbn-action" id="sbnAction" onclick="APP.sbnTap()"></div>
+        <div class="sbn-action" id="sbnAction" onclick="APP.sbnTap()" onkeydown="APP.a11yActivate(event)" role="button" tabindex="0"></div>
         <button class="sbn-close" onclick="document.getElementById('smartBanner').style.display='none';document.body.classList.remove('banner-visible');if(APP&&APP.sbnClose)APP.sbnClose();" aria-label="Close tip" title="Tips return next time you open the app" style="background:none;border:none;color:var(--mist);font-size:16px;cursor:pointer;padding:4px 6px;flex-shrink:0;font-family:var(--ff)">×</button>
         <div class="sbn-dots" id="sbnDots"></div>
       </div>
@@ -1298,7 +1443,37 @@
       style="background:none;border:none;color:var(--slate);font-size:16px;cursor:pointer;padding:4px;min-width:30px;min-height:30px;display:flex;align-items:center;justify-content:center;flex-shrink:0">✕</button>
   </div>
 
-  <script src="js/app.js"></script>
+  <!-- v6.19-restructure: batches 1-8 — core/state.js (D/S); DAL
+       (storage.js: LS/DB/SRC_DB/SHARD/migrateData/SCHEMA_VERSION/tag
+       registry/debouncedSave/_commitSave/migrateTagsToRegistry/
+       _txnUpdate/_txnDelete; auth.js: md5/hashPw); BAL (formatters,
+       merchant-matching, duplicate-detection, ai-insights/*); UI
+       (render.js, swipe-actions.js). All plain classic scripts, same
+       global scope as app.js — not ES modules yet. Load order matters:
+       state before dal/bal/ui/app since later files read/reassign D. -->
+  <!-- v6.19-restructure batch 10: utils.js first — zero deps besides
+       window.ENV (already set by env-config.js above). -->
+  <script src="js/utils/utils.js"></script>
+  <script src="js/core/state.js"></script>
+  <script src="js/dal/common/storage.js"></script>
+  <script src="js/dal/common/auth.js"></script>
+  <script src="js/bal/common/formatters.js"></script>
+  <script src="js/bal/common/merchant-matching.js"></script>
+  <script src="js/bal/common/duplicate-detection.js"></script>
+  <script src="js/bal/ai-insights/forecast.js"></script>
+  <script src="js/bal/ai-insights/insight-generation.js"></script>
+  <script src="js/bal/ai-insights/budget-suggestions.js"></script>
+  <script src="js/bal/ai-insights/digest-and-alerts.js"></script>
+  <script src="js/bal/ai-insights/parsing.js"></script>
+  <script src="js/ui/common/render.js"></script>
+  <script src="js/ui/common/swipe-actions.js"></script>
+  <!-- v6.19-restructure batch 11: app.js + app-init.js converted to
+       type="module" (doc's literal "Import path mechanics" step 1).
+       Every other extracted file stays a classic script, unchanged —
+       see PIB gotchas for why, and why this is safe (module scripts'
+       outer scope chain still reaches classic-script globals). -->
+  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/core/app-init.js"></script>
 
   <!-- sw.js registered from app.js; served as a real same-origin file (see NEW-001 in health report) -->
 </body>
