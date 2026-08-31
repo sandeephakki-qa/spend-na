@@ -4321,27 +4321,3 @@
       this.cm();
       setTimeout(() => this.showTagManager(), 50);
     };
-
-    // ════════════════════════════════════════════════════════════════
-    //  v6.19-restructure batch 11 — window re-exposure.
-    //  app.js is now type="module" (index.html), which means its
-    //  top-level declarations (APP, toast, _fmtAmtLive) are
-    //  module-scoped — NOT visible to inline HTML event-handler
-    //  attributes (true global scope), nor to js/core/app-init.js
-    //  (also now a module, loaded after — its own outer scope no
-    //  longer reaches into app.js's module scope either). Without
-    //  this block:
-    //    - every onclick="APP.x()" in index.html breaks
-    //    - onfocus/onblur="this.value=_fmtAmtLive(this)" breaks
-    //    - app-init.js's toast('Something went wrong...') call breaks
-    //  parseINR/fmtINR (bal/common/formatters.js) and rHistDebounced
-    //  (ui/common/render.js) do NOT need this — those files stayed
-    //  classic scripts (see PIB gotchas), so they're still ordinary
-    //  global-scope functions, unaffected by app.js's module status.
-    //  This block is the mechanical fix for going from classic-script
-    //  to module — not a behavior change, a restoration of prior
-    //  (classic-script) behavior under the new script type.
-    // ════════════════════════════════════════════════════════════════
-    window.APP = APP;
-    window._fmtAmtLive = _fmtAmtLive;
-    window.toast = toast;

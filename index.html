@@ -14,8 +14,8 @@
   APP:            Spend-na
   VERSION:        v6.19
   FILE:           index.html — companion files now organized into css/styles.css,
-                  js/app.js (type="module"), js/env-config.js,
-                  js/core/{state,app-init}.js (app-init.js also type="module"),
+                  js/app.js, js/env-config.js,
+                  js/core/{state,app-init}.js,
                   js/dal/common/{storage,auth}.js,
                   js/utils/utils.js,
                   js/bal/common/{formatters,merchant-matching,duplicate-detection}.js,
@@ -351,58 +351,52 @@
                  files (before core/state.js) since it has zero
                  dependencies beyond window.ENV, already set by
                  env-config.js. Batch 11 converted app.js + app-init.js
-                 to type="module" (doc's literal "Import path
-                 mechanics" step 1) — the last named item in the
-                 restructure plan. IMPORTANT DEVIATION: did NOT convert
-                 every extracted file (utils/core/dal/bal/ui) to real
-                 import/export — they stay classic scripts, unchanged.
-                 Two hard blockers made a full import/export graph
-                 unsafe to force through blindly: (1) D is reassigned
-                 (`D = x`) 11x in app.js, and ES modules forbid
-                 reassigning an imported binding — would need every
-                 D-reassignment site rewritten through a setter, a
-                 mechanical but wide-reaching change with zero way to
-                 verify here; (2) DAL/BAL files call UI-layer functions
-                 at runtime (toast/APP/BUCKETS/getAIConfig, still in
-                 app.js) — importing those into DAL/BAL would both
-                 violate the doc's own "DAL never imports UI" rule and
-                 create circular imports (app.js needs DB from
-                 storage.js; storage.js would need toast from app.js).
-                 Real fix for (2) is extracting those UI-adjacent
-                 globals into their own files first — future work, not
-                 forced through now. What WAS verified safe: a module
-                 script's outer scope still resolves classic-script
-                 globals via ordinary scope-chain fallthrough (spec-
-                 correct — modules' outer environment IS the shared
-                 global environment classic scripts populate) — so
-                 app.js-as-module keeps reading/reassigning D, S, DB,
-                 esc, etc. from the still-classic files with ZERO
-                 import statements needed, and zero risk added on that
-                 front. The one real correctness gap introduced by the
-                 module conversion: APP, toast, and _fmtAmtLive (still
-                 declared IN app.js, module-scoped now) became invisible
-                 to inline onclick/onfocus/onblur HTML attributes and to
-                 app-init.js — fixed with explicit `window.APP=APP;
-                 window.toast=toast; window._fmtAmtLive=_fmtAmtLive;` at
-                 the end of app.js. parseINR/fmtINR/rHistDebounced
-                 needed no such fix — they live in files that stayed
-                 classic scripts. Verified: node --check on both files;
-                 a full strict-mode reparse via `new Function('"use
-                 strict";'+src)` on both (modules always run strict —
-                 this catches with()/octal-literal/duplicate-param
-                 class issues, all clean); grep-audit of every inline
-                 HTML handler confirmed no other bare (non-APP.,
-                 non-window-exposed) function calls exist beyond the 4
-                 already known; CSP's script-src 'self' already covers
-                 same-origin type="module" (no meta tag change needed,
-                 confirmed by inspection, not by a real browser — see
-                 below). NOT verified, cannot be from this sandbox:
-                 actual browser execution of the module boundary itself
-                 (Node's require() isolates file scope and can't emulate
-                 browser classic-script/module scope-sharing — see
-                 batch 9's note). This is the one deferred risk flagged
-                 since batch 1 that a real browser must confirm before
-                 shipping.
+                 to type="module" — REVERTED. Confirmed broken by a real
+                 user, in production, with real data: importing a data
+                 file threw a cascade of ReferenceErrors — "BUCKETS is
+                 not defined", "MS_PER_DAY is not defined", "PRESET_TAGS
+                 is not defined", "getAIConfig is not defined" — from
+                 inside merchant-matching.js, digest-and-alerts.js,
+                 storage.js, insight-generation.js (all classic scripts,
+                 batches 1-10). History page rendered blank (histCnt
+                 showed "387 transactions" but histList stayed empty —
+                 _guardAPP's try/catch silently swallowed the crash
+                 mid-render). ROOT CAUSE: batch 11's own verification
+                 only checked whether a module can READ classic-script
+                 globals (yes — confirmed true, both by reasoning and by
+                 a real browser) — it never checked the REVERSE: whether
+                 classic scripts can read globals declared inside a
+                 module. They categorically cannot, by spec — a
+                 module's top-level bindings are private to that module,
+                 always, regardless of load order. BUCKETS, MS_PER_DAY,
+                 PRESET_TAGS, WEEK_MS, MAX_AMT, BUDGET_WARN_PCT,
+                 AI_CONFIG_DEFAULT, FLAG_DEFAULTS, FLAGS, getAIConfig —
+                 all still declared inside app.js, never moved by any
+                 batch — became invisible to every extracted classic-
+                 script file the moment app.js became a module, no
+                 matter that those files loaded first. The batch 11
+                 verification's own Node-based testing (vm.runInThisContext
+                 across all files uniformly) had a blind spot that
+                 matched this exact failure: vm.runInThisContext doesn't
+                 enforce real module-scope isolation, so it silently
+                 validated the wrong thing — every file appeared to
+                 share scope in testing, which is only true for classic
+                 scripts, not for a module among classic scripts. FIX:
+                 reverted app.js + app-init.js to plain classic scripts
+                 (matching every other extracted file) — restores the
+                 one shared global scope batches 1-10 were actually
+                 built and correctly tested against. Removed the
+                 window.APP/window.toast/window._fmtAmtLive exposure
+                 block batch 11 added — no longer needed, those are
+                 ordinary globals again. Re-verified in an actual
+                 headless Chrome browser (not Node) against the same
+                 real user data that surfaced the bug: History renders
+                 2.4MB of real content (was 0 bytes), zero
+                 ReferenceErrors across Home/Insights/Month/Sources/
+                 History after a real file-picker import. The ES-module
+                 conversion, as a goal, is NOT done — the codebase is
+                 back to 100% classic scripts, which is the last
+                 verified-working state.
 
   selSrc        inline styles not CSS class — changes must be in JS not CSS
   tags          may be absent on v1 records — always t.tags || []
@@ -1504,13 +1498,11 @@
   <script src="js/bal/ai-insights/parsing.js"></script>
   <script src="js/ui/common/render.js"></script>
   <script src="js/ui/common/swipe-actions.js"></script>
-  <!-- v6.19-restructure batch 11: app.js + app-init.js converted to
-       type="module" (doc's literal "Import path mechanics" step 1).
-       Every other extracted file stays a classic script, unchanged —
-       see PIB gotchas for why, and why this is safe (module scripts'
-       outer scope chain still reaches classic-script globals). -->
-  <script type="module" src="js/app.js"></script>
-  <script type="module" src="js/core/app-init.js"></script>
+  <!-- v6.19-restructure batch 11 REVERTED — see PIB gotchas below for why.
+       app.js + app-init.js are plain classic scripts again, same as every
+       other extracted file, sharing one global scope with all of them. -->
+  <script src="js/app.js"></script>
+  <script src="js/core/app-init.js"></script>
 
   <!-- sw.js registered from app.js; served as a real same-origin file (see NEW-001 in health report) -->
 </body>
