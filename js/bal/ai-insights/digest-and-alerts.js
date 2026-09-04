@@ -98,7 +98,7 @@
       // Walk back from yesterday
       for (let i = 1; i <= 30; i++) {
         const d = new Date(now); d.setDate(d.getDate() - i);
-        const dateStr = d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+        const dateStr = String(d.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[d.getMonth()];
         const hasSpend = txns.some(t => t.date === dateStr);
         if (hasSpend) break;
         streak++;

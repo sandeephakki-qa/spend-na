@@ -254,7 +254,7 @@
       }
 
       // Pattern 5: first spend today
-      const today = now.toLocaleDateString('en-IN', {day:'2-digit', month:'short'});
+      const today = String(now.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[now.getMonth()];
       const todayTxns = txns.filter(t => t.date === today);
       if (todayTxns.length === 0) {
         return `First spend of the day logged ✓`;

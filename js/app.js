@@ -183,10 +183,10 @@
     // logging a December spend in early January doesn't land in the future).
     function _parseDateInput(str) {
       const now = new Date();
-      const fallback = { date: now.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }), month: now.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }) };
+      const fallback = { date: String(now.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[now.getMonth()], month: MONTH_ABBR[now.getMonth()] + ' ' + now.getFullYear() };
       const parts = (str || '').trim().split(/\s+/);
       if (parts.length < 2) return fallback;
-      const mn = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const mn = MONTH_ABBR;
       const day = parseInt(parts[0], 10);
       const monIdx = mn.findIndex(m => m.toLowerCase() === (parts[1] || '').slice(0,3).toLowerCase());
       if (!day || day < 1 || day > 31 || monIdx === -1) return fallback;
@@ -201,6 +201,26 @@
       return {
         date: `${String(day).padStart(2,'0')} ${mn[monIdx]}`,
         month: `${mn[monIdx]} ${year}`
+      };
+    }
+
+    // v7.1: companion to _parseDateInput, for the native <input type="date">
+    // used by Add Spend. A native date input always returns either an
+    // empty string or a fully-qualified, valid "YYYY-MM-DD" — no partial
+    // input, no ambiguous month name, no "did they mean this year or last
+    // year" guessing. Converts straight to the app's internal {date, month}
+    // shape (same shape _parseDateInput returns, so callers don't care
+    // which one produced it).
+    function _parseISODate(iso) {
+      const now = new Date();
+      const fallback = { date: String(now.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[now.getMonth()], month: MONTH_ABBR[now.getMonth()] + ' ' + now.getFullYear() };
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+      if (!m) return fallback;
+      const year = parseInt(m[1], 10), monIdx = parseInt(m[2], 10) - 1, day = parseInt(m[3], 10);
+      if (monIdx < 0 || monIdx > 11 || day < 1 || day > 31) return fallback;
+      return {
+        date: `${String(day).padStart(2,'0')} ${MONTH_ABBR[monIdx]}`,
+        month: `${MONTH_ABBR[monIdx]} ${year}`
       };
     }
 
@@ -442,7 +462,13 @@
         // Install banner
         window.addEventListener('beforeinstallprompt', e => {
           e.preventDefault(); S.install = e;
-          document.getElementById('iBanner').classList.add('on');
+          // v7.0-responsive: explicit user request — was showing every
+          // fresh session with no memory of a prior dismissal, felt like
+          // it was "forcing" install on people who just want the browser.
+          // Now respects a permanent dismiss.
+          if (localStorage.getItem('sn_install_dismissed') !== '1') {
+            document.getElementById('iBanner').classList.add('on');
+          }
         });
         document.getElementById('iBannerBtn').onclick = () => {
           if (S.install) { S.install.prompt(); S.install.userChoice.then(() => document.getElementById('iBanner').classList.remove('on')); }
@@ -1583,9 +1609,9 @@
         txns.forEach(t => { const mk = t.month || 'Unknown'; mHistory[mk] = (mHistory[mk] || 0) + t.amount; });
         const mEntries = Object.entries(mHistory).slice(-4);
         const mMax = Math.max(...mEntries.map(([, v]) => v), 1);
-        const nowShort = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+        const nowShort = offsetMonthStr(0);
 
-        const overviewHtml = `
+        const overviewHtml = `<div class="ins-overview-grid">
       <!-- MONTHLY HISTORY -->
       ${mEntries.length > 1 ? `<div class="ins-card">
         <div class="ins-card-title">MONTH BY MONTH</div>
@@ -1637,7 +1663,8 @@
             </div>
           </div>`;
         } catch(e) { return ''; }
-      })()}`;
+      })()}
+    </div>`;
 
         // ── MONTH-WISE SECTIONS — personality/sharp-insight/stats/buckets/
         // top-bucket/heaviest-week/day-of-week all recompute scoped to ONE
@@ -1959,9 +1986,25 @@
           // AI cards are persistent singletons — park them hidden instead of
           // deleting, so aiRenderX() can still find and update them later.
           [...c.children].forEach(ch => {
-            if (sourceIds.includes(ch.id)) return;
-            if (ch.id && (ch.id.indexOf('ai') === 0 || ch.id === 'hHero')) { ch.style.display = 'none'; document.body.appendChild(ch); }
-            else ch.remove();
+            const isAiCard = ch.id && (ch.id.indexOf('ai') === 0 || ch.id === 'hHero');
+            if (isAiCard) {
+              if (sourceIds.includes(ch.id)) return; // still wanted this cycle, keep in place
+              ch.style.display = 'none'; document.body.appendChild(ch); // no longer wanted, park it
+            } else {
+              // v7.1 bugfix: bucket/hint slides get the SAME id string every
+              // single r_home() (positional — 'hBucketSlide'+i), even though
+              // they're brand-new DOM nodes each time. The old check here
+              // was `if (sourceIds.includes(ch.id)) return;` — since that's
+              // ALWAYS true for these (same id scheme every render), it kept
+              // returning early and never removed the stale old copy, so
+              // every render appended another full set on top without
+              // clearing the last one. Confirmed via real-browser testing:
+              // one add-transaction cycle took the bucket grid from 4 cards
+              // to 8, with the OLD (stale-total) set still visible alongside
+              // the new one. Unconditional remove here is correct — a fresh
+              // replacement is appended right below regardless.
+              ch.remove();
+            }
           });
           sourceIds.forEach(id => {
             const src = document.getElementById(id);
@@ -1980,6 +2023,30 @@
             const idx = Math.round(c.scrollLeft / (c.clientWidth * 0.9));
             [...dots.children].forEach((d,i) => d.classList.toggle('on', i === Math.min(idx, n-1)));
           };
+
+          // v7.0-responsive: explicit user request — cards should move
+          // continuously, not sit static waiting for a manual swipe.
+          // Auto-advances every 4s; pauses for 8s after the user touches/
+          // drags the carousel themselves, so it never fights a manual
+          // swipe. Skipped entirely under prefers-reduced-motion. Cleans
+          // up its own prior interval first — buildCarousel() re-runs on
+          // every r_home(), so without this, timers would silently pile
+          // up across renders.
+          if (c._autoAdvanceTimer) clearInterval(c._autoAdvanceTimer);
+          const isMatrixGrid = window.matchMedia('(min-width: 768px)').matches;
+          if (n > 1 && !isMatrixGrid && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            let pausedUntil = 0;
+            const advance = () => {
+              if (Date.now() < pausedUntil || document.hidden) return;
+              const slideW = c.clientWidth * 0.9;
+              const atEnd = c.scrollLeft >= c.scrollWidth - c.clientWidth - 4;
+              c.scrollTo({ left: atEnd ? 0 : c.scrollLeft + slideW, behavior: 'smooth' });
+            };
+            c._autoAdvanceTimer = setInterval(advance, 4000);
+            const pause = () => { pausedUntil = Date.now() + 8000; };
+            c.addEventListener('touchstart', pause, { passive: true });
+            c.addEventListener('pointerdown', pause);
+          }
         };
 
         // v6.10: ONE carousel only — was two stacked (Section 1 + Section 2),
@@ -2013,7 +2080,7 @@
 
       toggleInsightMonth(mon) {
         if (!S.insExpanded) S.insExpanded = {};
-        const nowKey = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+        const nowKey = offsetMonthStr(0);
         S.insExpanded[mon] = !(S.insExpanded[mon] !== undefined ? S.insExpanded[mon] : (mon === nowKey));
         const safeKey = mon.replace(/\s+/g, '-');
         const b = document.getElementById('insgrp-body-' + safeKey);
@@ -2257,7 +2324,7 @@
         }
 
         const BUCKET_ORDER = ['necessary','committed','comfortable','luxury'];
-        const nowMonKey = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+        const nowMonKey = offsetMonthStr(0);
 
         const txnCard = (t) => {
           const cfg = t.bucket ? BUCKETS[t.bucket] : null;
@@ -2328,7 +2395,7 @@
               return (ai===-1?99:ai)-(bi===-1?99:bi);
             });
           }
-          return `<div>
+          return `<div class="mgrp">
             <div class="mgrp-hdr" onclick="APP.toggleMonthGroup('${esc(mon)}')" style="cursor:pointer;user-select:none">
               <div class="mgrp-nm"><span id="mgrp-arrow-${safeKey}" style="margin-right:6px;font-size:12px">${arrow}</span>${esc(mon)}</div>
               <div class="mgrp-tot">${fmtF(grpTotal)}</div>
@@ -2382,7 +2449,7 @@
       },
       toggleMonthGroup(mon) {
         if (!S.histExpanded) S.histExpanded = {};
-        S.histExpanded[mon] = !( S.histExpanded[mon] !== undefined ? S.histExpanded[mon] : (mon === new Date().toLocaleDateString('en-IN',{month:'short',year:'numeric'})) );
+        S.histExpanded[mon] = !( S.histExpanded[mon] !== undefined ? S.histExpanded[mon] : (mon === offsetMonthStr(0)) );
         const safeKey = mon.replace(/\s+/g,'-');
         const body = document.getElementById('mgrp-body-' + safeKey);
         const arrow = document.getElementById('mgrp-arrow-' + safeKey);
@@ -2620,9 +2687,13 @@
         _addTags = []; // reset tag session on every Add Spend open (U-007, U-008)
         const ai = document.getElementById('addAmt'); if (ai) ai.value = '';
         const di = document.getElementById('addDesc'); if (di) di.value = '';
-        // BUG-15: pre-fill today's date, user can edit
+        // BUG-15: pre-fill today's date, user can edit. v7.1: ISO format
+        // (YYYY-MM-DD) — what a native <input type="date"> requires.
         const dateEl = document.getElementById('addDate');
-        if (dateEl) dateEl.value = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+        if (dateEl) {
+          const t = new Date();
+          dateEl.value = t.getFullYear() + '-' + String(t.getMonth()+1).padStart(2,'0') + '-' + String(t.getDate()).padStart(2,'0');
+        }
         document.getElementById('srcGrid').innerHTML = SRCS.map(s =>
           `<div class="src" data-s="${s.k}" onclick="APP.selSrc('${s.k}')" style="flex:1;padding:10px 6px;border-radius:12px;border-width:1.5px;border-style:solid;border-color:var(--fog);background:var(--card);cursor:pointer;text-align:center;transition:all .12s">
         <div style="font-size:14px;font-weight:700;color:var(--slate)">${s.i}</div>
@@ -2703,7 +2774,7 @@
         S.saveBusy = true;
         try {
           const now = new Date();
-          const picked = _parseDateInput(document.getElementById('addDate')?.value);
+          const picked = _parseISODate(document.getElementById('addDate')?.value);
           D.transactions = [{ id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, timestamp: now.toISOString(), date: picked.date, time: now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }), month: picked.month, merchant: desc || 'Manual Entry', amount: amt, bucket: S.addBkt, source: S.addSrc, tags: [..._addTags] }, ...(D.transactions || [])];
           DB.save(D); this.markUnsaved();
           this.checkBackupReminder();
@@ -3357,7 +3428,7 @@
               sd.sources.unshift({
                 id: `src_cf_${Date.now()}`,
                 timestamp: now.toISOString(),
-                date: now.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+                date: String(now.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[now.getMonth()] + ' ' + now.getFullYear(),
                 month: currentMonth,
                 name: 'Carried Forward',
                 amount: carryAmt,
@@ -3459,7 +3530,7 @@
       openAddSource(prefill) {
         const isEdit = !!prefill;
         const now = new Date();
-        const defaultDate = now.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+        const defaultDate = String(now.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[now.getMonth()] + ' ' + now.getFullYear();
 
         modal(
           isEdit ? 'Edit Source' : '+ Add Source',
@@ -3511,7 +3582,7 @@
                   sd.sources.unshift({
                     id: `src_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                     timestamp: entryNow.toISOString(),
-                    date: entryNow.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+                    date: String(entryNow.getDate()).padStart(2,'0') + ' ' + MONTH_ABBR[entryNow.getMonth()] + ' ' + entryNow.getFullYear(),
                     month: offsetMonthStr(0),
                     name,
                     amount: amt,
@@ -3991,7 +4062,7 @@
         if (!getAIConfig().monthEndWarn) { card.style.display = 'none'; return; }
         try {
           // Check if dismissed this month
-          const curMon = new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+          const curMon = offsetMonthStr(0);
           const warned = _safeGet('sn_monthend_warned', {}); // CR-03
           if (warned.dismissed && warned.month === curMon) { card.style.display = 'none'; return; }
           const warnings = _getMonthEndWarnings();

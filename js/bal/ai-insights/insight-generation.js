@@ -80,7 +80,7 @@
       if (txns.length < 3) return null;
 
       const total = txns.reduce((s,t)=>s+t.amount,0);
-      const prevMonth = (() => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth()-1); return d.toLocaleDateString('en-IN',{month:'short',year:'numeric'}); })();
+      const prevMonth = offsetMonthStr(-1);
       const prevTxns = (D.transactions||[]).filter(t=>t.month===prevMonth);
       const prevTotal = prevTxns.reduce((s,t)=>s+t.amount,0);
 

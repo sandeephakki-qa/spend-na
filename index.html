@@ -398,6 +398,201 @@
                  back to 100% classic scripts, which is the last
                  verified-working state.
 
+  responsive    v7.0-responsive: explicit user request — removed the
+                fixed-phone-card layout (v5.5-v6.6 design: #app locked to
+                420-440px x 820-880px, floating on a dark background at
+                768px+). #app now fills the real viewport at every size.
+                Per-screen treatment instead of one global rule: forms/
+                auth (trust, lock via .lk-card, forgot-password via
+                .fg-card, onboarding, add-spend, settings, limits,
+                normalize) capped at max-width:480px centered — going
+                edge-to-edge would stretch a password field across a
+                2560px monitor. Data screens go edge-to-edge: History's
+                month groups reflow into a real CSS grid (needed one
+                small JS hook — class="mgrp" added to renderMonthGroup's
+                wrapper div, zero logic change, since it shared an
+                unclassed <div> shape with the sort-bar row above it).
+                Two items deliberately NOT done this pass, reverted
+                rather than shipped broken: (1) Insights — insightsBody
+                mixes .ins-card/.creep-card overview cards, a bare
+                section-label div, per-month blocks, and a footer note,
+                all concatenated as raw strings with no wrapper around
+                just the cards; a blanket grid rule visibly broke the
+                layout in real-browser testing (confirmed via headless
+                Chrome + real user data, not guessed) — needs the same
+                kind of JS wrapper as History's .mgrp fix, scoped
+                correctly, before it can grid. (2) Home — the AI/bucket
+                cards aren't a static stack; buildCarousel() physically
+                moves them into ONE swipeable one-at-a-time carousel
+                mixed with the AI insight/forecast/payday cards. Left
+                the carousel mechanism itself untouched (real JS
+                decision needed: skip carousel-building on wide screens?
+                show both a carousel and a grid?) — only capped its
+                width to max-width:480px so the pre-existing
+                .home-frame .card-carousel > * rule (a "hero frame" look,
+                flex:0 0 100%, unrelated to this pass) stops stretching
+                one AI card edge-to-edge across the full viewport, which
+                looked broken once nothing else constrained the
+                surrounding card. .home-frame's own height:30vh is
+                unrelated pre-existing sizing (same relative proportions
+                on mobile) — not a regression, left alone. Verified: real
+                headless Chrome (not just Node), 3 viewports (390/768/
+                1440px), all 5 tabs, real user data via actual file-picker
+                import — 0 errors beyond the pre-existing unrelated
+                Cloudflare-beacon/service-worker CSP issues (flagged
+                separately, not yet fixed).
+
+                Follow-up round, same pass (explicit user feedback after
+                first review): (1) Settings/Limits/Normalize were also
+                capped at 480px like a password screen — they hold lists
+                of toggles/options, not a single field, so widened to
+                680px. (2) Install banner (#iBanner, bottom bar) showed
+                on every fresh session with no memory of a prior
+                dismissal — added localStorage persistence
+                (sn_install_dismissed) so closing it stays closed. Note:
+                the small native browser icon some users see near the
+                address bar is Chrome's own PWA-install affordance for
+                any page with a valid manifest.json — that's standard
+                browser behavior, not app-controlled, not the same thing
+                as the in-app banner. (3) Home carousel now auto-advances
+                continuously (every 4s, smooth scroll, wraps to start) —
+                explicit request. Pauses 8s after any manual touch/
+                pointer interaction so it never fights a real swipe;
+                skipped entirely under prefers-reduced-motion; clears its
+                own prior interval on every buildCarousel() re-run so
+                timers can't pile up across renders (buildCarousel() runs
+                on every r_home()). (4) Confirmed, not built: resizing an
+                open browser window narrower already correctly collapses
+                to the mobile layout live, no reload needed — same
+                viewport-width media queries driving both directions,
+                verified by live-resizing an active session in headless
+                Chrome (1440px -> 375px mid-session) rather than only
+                testing fresh loads at each size.
+
+                Matrix-grid round (explicit user request: "widgets in
+                matrix format, 3xN big screen / 1xN narrow"): replaced
+                the ad-hoc per-screen grid rules with one reusable
+                .widget-matrix pattern — 1 column <768px (unchanged
+                mobile), 2 columns 768-1199px, 3 columns 1200px+. Applied
+                to History (as before) and, this round, actually fixed
+                the two previously-deferred items instead of leaving them
+                open: (1) Insights — added a real wrapper this time
+                (<div class="ins-overview-grid"> around just
+                overviewHtml's homogeneous cards in js/app.js, closed
+                right after Spend Twin, before the month-wise sections
+                begin) so the grid targets only the actual cards, not the
+                section label/per-month blocks/footer that broke the
+                first attempt. (2) Home — buildCarousel()'s cards now
+                lay out in the same matrix grid on 768px+ instead of
+                staying a one-at-a-time swipe carousel; the carousel
+                mechanism (dots, auto-advance) is hidden/skipped at that
+                width, not removed — mobile keeps the full swipe+
+                auto-advance experience unchanged.
+
+                Two real CSS cascade bugs found and fixed via real-browser
+                computed-style inspection (not guessed): (a)
+                buildCarousel() sets an INLINE style="display:flex" on
+                #homeCarousel1 every render (for mobile's layout) — inline
+                styles beat any external stylesheet rule regardless of
+                selector specificity, so the grid rule needed
+                `!important` to win at all; confirmed via
+                getComputedStyle before/after (was "flex", now "grid").
+                (b) .home-frame's base rule (height:30vh, max-height:260px,
+                overflow:hidden — sized for a one-slide mobile hero frame)
+                sits LATER in the file than the new matrix override; same
+                specificity (single class selector both sides) means
+                source order decides the tie, and the later rule was
+                winning regardless of the media query matching — grid
+                rows 2+ were being clipped/invisible. Also needed
+                `!important`. Both confirmed fixed by re-inspecting
+                computed styles after the change, not just re-screenshotting.
+                Auto-advance timer now checks matchMedia('(min-width:768px)')
+                once per buildCarousel() call (build-time check, not a
+                continuous resize listener) and skips entirely in matrix
+                mode — no point smooth-scrolling a carousel that isn't
+                scrollable anymore.
+
+                Verified: real headless Chrome, 3 viewport tiers (390/
+                768/1440px matching the three column counts exactly:
+                confirmed 1/2/3 columns via screenshot at each), all 5
+                tabs, real user data via actual file-picker import, 0
+                errors beyond the pre-existing unrelated Cloudflare/SW
+                CSP issues.
+
+  Empty-state/Month fixes (same round, real user screenshot): .empty-state
+  (Month/History's "nothing yet" screens) had ZERO layout CSS at all —
+  every rule was inline on children, so on a wide screen it sat
+  left-aligned with a huge blank page around it, looking broken. Added
+  centering CSS matching the already-correct .ins-empty pattern. Also
+  gave My Month's populated view (#mmBody) the same 680px capped-width
+  tier as Settings/Limits — same "single dashboard, not a repeated
+  grid" shape, was falling through with no treatment at all.
+
+  CRITICAL BUG (pre-existing, unrelated to responsive/matrix work — found
+  via real user report + real-browser diagnosis, not guessed): en-IN
+  locale's toLocaleDateString({month:'short'}) renders September as
+  "Sept" (4 letters) while all 11 other months are the standard 3-letter
+  abbreviation (confirmed by testing all 12 months directly). Every
+  transaction's stored month key came from _parseDateInput's fixed
+  3-letter array ("Sep 2026"), but ~18 call sites across app.js and the
+  bal/ files independently regenerated "current month" via the locale
+  API instead, producing "Sept 2026" — never matching. Result: Home's
+  bucket totals, My Month, Limits, and History's default-expanded month
+  all read as empty/₹0 for the real current month specifically whenever
+  that month is September, even though the transactions were saved
+  correctly underneath. This is why a September add looked like "nothing
+  refreshes" — it wasn't a refresh bug, it was a silent string mismatch.
+  FIXED: added MONTH_ABBR (fixed 3-letter array) to
+  js/bal/common/formatters.js; offsetMonthStr/offsetMonthLong/_fmtDate/
+  _fmtMonth and every other direct toLocaleDateString(month:'short')
+  call site (insight-generation.js's prevMonth, digest-and-alerts.js's
+  streak date-matching, parsing.js's today-check, plus ~10 sites in
+  app.js — current-month checks in Insights/History/Limits/month-end-
+  warning, and 3 source-record date stamps) now all use the same fixed
+  array. Also fixed a temporal-dead-zone bug this surfaced in
+  _parseDateInput's fallback (referenced `mn` before its `const`
+  declaration — was masked before since the fallback path is rarely hit).
+  ALSO FOUND, SAME DIAGNOSIS SESSION: buildHomeCarousels()'s cleanup
+  logic wrongly kept stale bucket/hint slides instead of removing them —
+  they get the SAME id string every render (positional: 'hBucketSlide'+i)
+  even though they're fresh DOM nodes each time, so the
+  `sourceIds.includes(ch.id)` fast-path always matched and skipped
+  removal. Every re-render appended another full set without clearing
+  the last one — confirmed via real-browser DOM inspection: one
+  add-transaction cycle took the bucket grid from 4 cards to 8, old
+  (stale-total) cards sitting alongside new ones. This pre-dates the
+  matrix-grid work — it was there in the one-at-a-time carousel too,
+  just invisible (you'd swipe past a duplicate without noticing, and
+  see more dots than expected); the matrix grid made it glaringly
+  visible by showing all cards simultaneously. FIXED: bucket/hint slides
+  now always get removed unconditionally in the cleanup pass (a fresh
+  replacement is appended right after anyway); AI-card singleton
+  park-if-unwanted behavior is unchanged. Both fixes verified via the
+  exact real-browser reproduction that found them, re-run after the fix:
+  offsetMonthStr(0) now returns "Sep 2026" matching stored data;
+  summary(currentMonth) now correctly shows the added ₹999; carousel
+  child count stays at 6 (2 AI cards + 4 buckets) instead of growing to
+  10; My Month screen shows real ₹500 total instead of "Nothing sorted
+  yet" after adding a transaction. Full 3-viewport/5-tab regression
+  swept clean, 0 errors, after both fixes.
+
+  Date picker (explicit user request, same root cause family): Add
+  Spend's date field was free-text (type="text", parsed via
+  _parseDateInput's string-splitting + a year-rollback heuristic).
+  User found a real edge: editing the pre-filled "03 Sept" down to
+  "02 Sept" could land on the wrong year via that heuristic. Converted
+  #addDate to a native <input type="date"> — eliminates the whole
+  parsing step, since the browser only ever returns a valid,
+  unambiguous ISO date (YYYY-MM-DD) or empty, never a partial/ambiguous
+  string. Added _parseISODate() (js/app.js, next to _parseDateInput,
+  which stays untouched — still used for other free-text date flows
+  elsewhere) to convert the ISO value straight into the app's internal
+  {date, month} shape. r_add()'s pre-fill now sets ISO format instead
+  of a locale month name. Verified: re-ran the exact reported scenario
+  (pre-filled 2026-09-03, changed day to 02) — saved transaction
+  correctly shows "02 Sep" / "Sep 2026", no year rollback. Full
+  regression swept clean, 0 errors.
+
   selSrc        inline styles not CSS class — changes must be in JS not CSS
   tags          may be absent on v1 records — always t.tags || []
   SW            must be served as real /sw.js — data: and blob: URIs are opaque-origin
@@ -1278,8 +1473,13 @@
             </div>
             <div class="add-sec" style="margin-bottom:0">
               <span class="add-lbl">DATE</span>
-              <input class="add-in" id="addDate" type="text" inputmode="text"
-                maxlength="20" placeholder="e.g. 23 Mar"
+              <!-- v7.1: was type="text" with free-text parsing via
+                   _parseDateInput — a year-rollback heuristic there could
+                   misfire (e.g. editing "03 Sept" down to "02 Sept" landed
+                   on the wrong year). Native date picker removes the whole
+                   parsing step: browser only ever returns a valid,
+                   unambiguous ISO date, no guessing needed. -->
+              <input class="add-in" id="addDate" type="date"
                 style="margin-bottom:0"
                 value="">
             </div>
@@ -1456,7 +1656,7 @@
   <div id="iBanner">
     <div class="ib-txt">Add Spend-na to your home screen for the best experience.</div>
     <button class="ib-install" id="iBannerBtn">Install</button>
-    <button class="ib-close" onclick="document.getElementById('iBanner').classList.remove('on')">✕</button>
+    <button class="ib-close" onclick="localStorage.setItem('sn_install_dismissed','1');document.getElementById('iBanner').classList.remove('on')">✕</button>
   </div>
 
   <!-- iOS Chrome → Safari nudge — shown every session on Chrome iOS -->
